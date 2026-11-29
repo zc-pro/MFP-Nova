@@ -244,3 +244,48 @@ def test_stage35_clean_bottleneck_pure_orth_and_mask_token():
     loss.backward()
     assert model.path_b.mask_token.grad is not None
 
+
+def test_step_b0_mutex_renorm_and_structured_pair_coupling():
+    from mfp_nova.decisions import compute_train_pair_coupling, expected_jaccard_decode
+
+    # 4 labels: (0, 1) strictly co-occur; (2, 3) strictly mutex
+    y_train = np.array([
+        [1, 1, 0, 0],
+        [1, 1, 0, 0],
+        [1, 1, 0, 0],
+        [1, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 1],
+    ], dtype=np.float32)
+    mutex = np.zeros((4, 4), dtype=bool)
+    mutex[2, 3] = mutex[3, 2] = True
+
+    pair = compute_train_pair_coupling(y_train, mutex_matrix=mutex, smoothing=1.0, clip=4.0)
+    assert pair[0, 1] > 0.5 and pair[2, 3] == 0.0 and np.allclose(np.diag(pair), 0.0)
+
+    # Borderline probabilities where independent EJ picks {0} or {2}, while strong pair coupling lifts {0, 1}.
+    probs = np.array([[0.58, 0.42, 0.05, 0.05], [0.05, 0.05, 0.85, 0.84]])
+    pred_plain = expected_jaccard_decode(probs, top_m=4, mutex_matrix=mutex)
+    assert not (pred_plain[1, 2] and pred_plain[1, 3])  # mutex enforced
+
+    pred_struct = expected_jaccard_decode(probs, top_m=4, mutex_matrix=mutex, pair_matrix=pair, pair_weight=1.5)
+    assert pred_struct[0, 0] and pred_struct[0, 1]
+    assert not (pred_struct[1, 2] and pred_struct[1, 3])
+
+    decision = {
+        "rule": "structured_expected_jaccard",
+        "task": "fine39",
+        "labels": ["a", "b", "c", "d"],
+        "alpha": 1.0,
+        "beta0": 0.0,
+        "beta1": 0.0,
+        "log_positive_weights": [0.0] * 4,
+        "top_m": 4,
+        "pair_matrix": pair.tolist(),
+        "pair_weight": 1.5,
+        "card_bias": 0.0,
+    }
+    pred_dec = apply_decision(probs, ["a", "b", "c", "d"], "fine39", decision)
+    assert pred_dec[0, 0] and pred_dec[0, 1]
+
+

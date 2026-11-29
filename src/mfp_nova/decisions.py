@@ -32,8 +32,28 @@ def function_decisions(probabilities, projection, label_threshold, secondary_thr
     return predicted & (keep.astype(int) @ projection.T > 0)
 
 
-def expected_jaccard_decode(probabilities, top_m=8, mutex_matrix=None):
-    """Exact Bayes-optimal Expected Sample Jaccard over top-M calibrated candidates per sample."""
+def compute_train_pair_coupling(targets, mutex_matrix=None, smoothing=25.0, clip=4.0):
+    """Compute shrunk pairwise log-odds coupling matrix strictly from Train targets."""
+    y = np.asarray(targets, dtype=np.float64) > 0.5
+    n = float(len(y))
+    pos = y.sum(axis=0)
+    n11 = y.astype(np.float64).T @ y.astype(np.float64)
+    n10 = pos[:, None] - n11
+    n01 = pos[None, :] - n11
+    n00 = n - pos[:, None] - pos[None, :] + n11
+    lor = np.log(((n11 + 0.5) * (n00 + 0.5)) / ((n10 + 0.5) * (n01 + 0.5)))
+    min_sup = np.minimum(pos[:, None], pos[None, :])
+    shrink = min_sup / (min_sup + float(smoothing))
+    coupling = np.clip(lor * shrink, -float(clip), float(clip)).astype(np.float32)
+    np.fill_diagonal(coupling, 0.0)
+    if mutex_matrix is not None:
+        coupling[np.asarray(mutex_matrix, dtype=bool)] = 0.0
+    return coupling
+
+
+def expected_jaccard_decode(probabilities, top_m=8, mutex_matrix=None,
+                            pair_matrix=None, pair_weight=0.0, card_bias=0.0):
+    """Exact Bayes-optimal Expected Sample Jaccard over top-M subsets with mutex renormalization."""
     probs = np.asarray(probabilities, dtype=np.float64)
     n, c = probs.shape
     m = min(int(top_m), c)
@@ -43,28 +63,46 @@ def expected_jaccard_decode(probabilities, top_m=8, mutex_matrix=None):
 
     states = np.array([[(s >> j) & 1 for j in range(m)] for s in range(1 << m)], dtype=np.float32)
     cand_s = states[1:]
+    state_sizes = states.sum(axis=1)
     inter = states @ cand_s.T
-    union_base = states.sum(axis=1, keepdims=True) + cand_s.sum(axis=1, keepdims=True).T - inter
+    union_base = state_sizes[:, None] + cand_s.sum(axis=1, keepdims=True).T - inter
     j_mat = np.where(union_base > 0, inter / np.maximum(union_base, 1.0), 0.0).astype(np.float32)
+
     mutex = np.asarray(mutex_matrix, dtype=bool) if mutex_matrix is not None else None
-    pair_in_c = (cand_s[:, :, None] * cand_s[:, None, :]) > 0.5 if mutex is not None else None
+    pair_mat = np.asarray(pair_matrix, dtype=np.float32) if pair_matrix is not None else None
+    use_pair = pair_mat is not None and float(pair_weight) != 0.0
+    pair_in_s = np.triu(states[:, :, None] * states[:, None, :], k=1) if (mutex is not None or use_pair) else None
+    pair_in_c = pair_in_s[1:] if pair_in_s is not None else None
 
     pred = np.zeros((n, c), dtype=bool)
     for start in range(0, n, 1024):
         end = min(start + 1024, n)
-        pb = p_top[start:end].astype(np.float32)
-        log_p = np.log(np.clip(pb, 1e-6, 1.0 - 1e-6))
-        log_1mp = np.log(np.clip(1.0 - pb, 1e-6, 1.0 - 1e-6))
-        py = np.exp(log_p @ states.T + log_1mp @ (1.0 - states).T)
-        exp_j = py @ j_mat
+        pb = np.clip(p_top[start:end], 1e-6, 1.0 - 1e-6).astype(np.float32)
+        logits_b = np.log(pb / (1.0 - pb))
+        energy = logits_b @ states.T
+        if float(card_bias) != 0.0:
+            energy += float(card_bias) * state_sizes[None, :]
+        idx_b = top_idx[start:end]
+        if use_pair:
+            sub_p = pair_mat[idx_b[:, :, None], idx_b[:, None, :]]
+            energy += float(pair_weight) * np.einsum("bmn,smn->bs", sub_p, pair_in_s)
+        illegal_cand = None
         if mutex is not None:
-            idx_b = top_idx[start:end]
             sub_m = mutex[idx_b[:, :, None], idx_b[:, None, :]]
-            illegal = np.einsum("bmn,smn->bs", sub_m, pair_in_c) > 0
-            exp_j[illegal] = -1.0
+            illegal_cand = np.einsum("bmn,smn->bs", sub_m, pair_in_c) > 0
+            illegal_states = np.concatenate([np.zeros((end - start, 1), dtype=bool), illegal_cand], axis=1)
+            energy[illegal_states] = -1e9
+        energy -= energy.max(axis=1, keepdims=True)
+        py = np.exp(energy)
+        if mutex is not None:
+            py[illegal_states] = 0.0
+        py /= np.maximum(py.sum(axis=1, keepdims=True), 1e-12)
+        exp_j = py @ j_mat
+        if illegal_cand is not None:
+            exp_j[illegal_cand] = -1.0
         best_s = cand_s[exp_j.argmax(axis=1)] > 0.5
         rows = np.arange(start, end)[:, None]
-        pred[rows, top_idx[start:end]] = best_s
+        pred[rows, idx_b] = best_s
     return pred
 
 
@@ -73,7 +111,7 @@ def apply_decision(probabilities, labels, task, decision):
         raise ValueError('Decision task/label order differs from model')
     probs = np.asarray(probabilities, dtype=np.float64)
     rule = decision.get('rule', 'function')
-    if rule == 'prior_calibrated_expected_jaccard':
+    if rule in ('prior_calibrated_expected_jaccard', 'structured_expected_jaccard'):
         p_clip = np.clip(probs, 1e-6, 1.0 - 1e-6)
         z = np.log(p_clip / (1.0 - p_clip))
         log_w = np.asarray(decision['log_positive_weights'], dtype=np.float64)[None, :]
@@ -83,7 +121,13 @@ def apply_decision(probabilities, labels, task, decision):
         if decision.get('granularity_mutex', False) and task == 'fine39':
             from .bio_taxonomy import granularity_mutex_matrix
             mutex_mat = granularity_mutex_matrix(labels)
-        return expected_jaccard_decode(q, top_m=decision.get('top_m', 8), mutex_matrix=mutex_mat)
+        pair_mat = decision.get('pair_matrix')
+        return expected_jaccard_decode(
+            q, top_m=decision.get('top_m', 8), mutex_matrix=mutex_mat,
+            pair_matrix=pair_mat,
+            pair_weight=float(decision.get('pair_weight', 0.0)),
+            card_bias=float(decision.get('card_bias', 0.0)),
+        )
     return function_decisions(probs, function_projection(labels, task),
                               decision['label_threshold'], decision.get('secondary_threshold'))
 
