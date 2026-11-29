@@ -376,7 +376,8 @@ def epoch_loss_settings(config, epoch):
         loss['branch_supervision'] = settings['branch_supervision']
     ramp = min(1, epoch/max(1, settings.get('aux_warmup_epochs', 5)))
     for key in ('direct', 'branch', 'reconstruction', 'prototype', 'diversity', 'balance', 'factor',
-                'evidence', 'b_latent', 'annotation_set', 'sym_rank', 'rank_weight', 'bio_weight'):
+                'evidence', 'b_latent', 'annotation_set', 'sym_rank', 'rank_weight', 'bio_weight',
+                'lupi_feat', 'lupi_kd'):
         if key in loss:
             if key == "branch" and config.get("model_name") == "privilegedbridge" and config["model"].get("stage") == "B":
                 continue  # PB's specified teacher objective uses a fixed 0.2 branch term.
@@ -861,6 +862,9 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
             else training_data.positive_multipliers * cb_tensor
         )
         print(f"Cluster-balanced positive risk | alpha={cluster_balance_alpha:.3f}", flush=True)
+    if settings.get("lupi_teacher"):
+        training_data.attach_lupi_teacher(settings["lupi_teacher"])
+        print(f"LUPI privileged teacher attached (Train-only): {settings['lupi_teacher']}", flush=True)
     if use_oof:
         training_data = ScoredPeptides(training_data, oof_scores[np.searchsorted(train_indices, training_data.indices)])
     loader_settings = dict(num_workers=num_workers, pin_memory=pin_memory, collate_fn=collate_multimodal)
@@ -1359,7 +1363,12 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
                 j_b = float(np.where(union_b > 0, (y_bool & pred_b).sum(axis=1) / np.maximum(union_b, 1), 0.0).mean())
                 prev_b = branch_best.get(br)
                 if prev_b is None or j_b > prev_b["jaccard"]:
-                    prefixes = ("path_a.", "path_a_gran.") if br == "a" else (f"path_{br}.",)
+                    if br == "a":
+                        prefixes = ("path_a.", "path_a_gran.", "stereo_gate_a.")
+                    elif br == "b":
+                        prefixes = ("path_b.", "stereo_gate_b.", "kd_prost_proj.", "kd_prot_proj.")
+                    else:
+                        prefixes = (f"path_{br}.",)
                     branch_best[br] = {
                         "jaccard": j_b,
                         "epoch": epoch,

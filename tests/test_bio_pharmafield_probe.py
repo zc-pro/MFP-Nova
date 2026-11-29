@@ -326,4 +326,90 @@ def test_step_b1_stereo_cap_gate_zero_init_and_branch_isolation():
     assert model.stereo_gate_b.net[-1].weight.grad is not None
 
 
+def test_step_b2_lupi_distillation_losses_and_isolation(tmp_path):
+    from mfp_nova.models.dualpath_mfp import pu_safe_kd_loss
+    from mfp_nova.multimodal import MultimodalPeptides
+
+    # 1) PU-safe KD loss: positives y==1 must have zero gradient; y==0 gets clamped soft target.
+    logits = torch.zeros((2, 4), requires_grad=True)
+    targets = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    t_probs = torch.tensor([[0.99, 0.99, 0.10, 0.50], [0.20, 0.01, 0.80, 0.10]])
+    kd = pu_safe_kd_loss(logits, targets, t_probs, max_unlabeled_soft=0.85)
+    kd.backward()
+    assert logits.grad[0, 0].item() == 0.0 and logits.grad[1, 1].item() == 0.0
+    assert logits.grad[0, 1].item() != 0.0
+
+    # 2) DualPathMFP with use_lupi_distill=True: branch isolation & eval zero-teacher-dependency.
+    labels = PeptideData(DATA_ROOT, "fine39").labels
+    rng = np.random.default_rng(31)
+    y = (rng.random((16, 39)) < 0.15).astype(np.float32)
+    y[:, 0] = 1.0
+    stats = label_statistics(y, np.arange(16), labels)
+
+    model = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=2, b_prop_depth=1, b_latent_count=8, b_latent_depth=2,
+        b_decoder_depth=0, use_aa34_path=True, full_branch_rdrop=True,
+        clean_span_mask=True, use_stereo_gate=True, use_lupi_distill=True,
+        lupi_prost_dim=48, lupi_prot_dim=40,
+    )
+    groups = model.branch_parameter_groups()
+    assert len(groups) == 3
+
+    s1 = _make_sample(10, seed=1)
+    s2 = _make_sample(14, seed=2)
+    for s in (s1, s2):
+        s["teacher_probs"] = torch.rand(39)
+        s["teacher_latent_prost"] = torch.randn(48)
+        s["teacher_latent_prot"] = torch.randn(40)
+    batch = collate_multimodal([s1, s2])
+
+    model.train()
+    loss, terms, out = model.compute_loss(
+        batch,
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "modality_dropout": 0.0, "rdrop": 0.1, "sym_rank": 0.04, "lupi_feat": 0.25, "lupi_kd": 0.20},
+        return_output=True,
+    )
+    assert out["path_b_latent_vec"].shape == (2, 64)
+    assert "lupi_feat" in terms and "lupi_kd_a" in terms and "lupi_kd_b" in terms
+    loss.backward()
+    assert model.kd_prost_proj.weight.grad is not None and model.kd_prost_proj.weight.grad.abs().sum() > 0
+    assert model.kd_prot_proj.weight.grad is not None and model.kd_prot_proj.weight.grad.abs().sum() > 0
+
+    # Verify lupi_feat only updates Path B, never Path A.
+    model.zero_grad()
+    out2 = model(batch)
+    t2 = model._branch_terms(out2, batch["y"], {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "lupi_max_unlabeled_soft": 0.85}, batch=batch)
+    t2["lupi_feat"].backward()
+    assert all((p.grad is None or p.grad.abs().sum() == 0) for p in model.path_a.parameters())
+    assert model.kd_prost_proj.weight.grad.abs().sum() > 0
+
+    # Verify eval() inference works without any teacher keys in batch.
+    model.eval()
+    clean_batch = collate_multimodal([_make_sample(10, seed=1), _make_sample(14, seed=2)])
+    with torch.no_grad():
+        eval_out = model(clean_batch)
+    assert eval_out["logits"].shape == (2, 39) and torch.isfinite(eval_out["logits"]).all()
+
+    # 3) Test MultimodalPeptides.attach_lupi_teacher row_id alignment & missing-row check.
+    dummy_ds = object.__new__(MultimodalPeptides)
+    dummy_ds.indices = np.array([2, 0], dtype=np.int64)
+    dummy_ds.source = type("Src", (), {"data": type("Dat", (), {"rows": np.array([101, 102, 103])})()})()
+    t_path = tmp_path / "lupi_teacher.npz"
+    np.savez(
+        t_path,
+        row_id=np.array([101, 102, 103], dtype=np.int64),
+        teacher_probs=np.full((3, 39), 0.25, dtype=np.float16),
+        latent_prost=np.arange(3 * 48, dtype=np.float32).reshape(3, 48).astype(np.float16),
+        latent_prot=np.zeros((0, 0), dtype=np.float16),
+    )
+    dummy_ds.attach_lupi_teacher(t_path)
+    assert dummy_ds.lupi_probs.shape == (2, 39)
+    assert dummy_ds.lupi_latent_prost.shape == (2, 48)
+    assert dummy_ds.lupi_latent_prot is None
+
+
+
 

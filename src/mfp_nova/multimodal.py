@@ -448,6 +448,9 @@ class MultimodalPeptides(Dataset):
                  indices=None, orth_feature_root=None):
         self.source = source
         self.positive_multipliers = None
+        self.lupi_probs = None
+        self.lupi_latent_prost = None
+        self.lupi_latent_prot = None
         self.sequence_only = sequence_only
         self.cache = CachedPeptides(source.data, feature_root, split)
         pool = self.cache.indices if indices is None else indices
@@ -496,7 +499,33 @@ class MultimodalPeptides(Dataset):
             sample["m_obs"] = torch.from_numpy(self.source.bio_m_obs[i].astype(np.float32))
         if self.positive_multipliers is not None:
             sample["positive_multiplier"] = self.positive_multipliers[index]
+        if self.lupi_probs is not None:
+            sample["teacher_probs"] = torch.from_numpy(self.lupi_probs[index].astype(np.float32))
+            if self.lupi_latent_prost is not None:
+                sample["teacher_latent_prost"] = torch.from_numpy(self.lupi_latent_prost[index].astype(np.float32))
+            if self.lupi_latent_prot is not None:
+                sample["teacher_latent_prot"] = torch.from_numpy(self.lupi_latent_prot[index].astype(np.float32))
         return sample
+
+    def attach_lupi_teacher(self, path):
+        """Attach Train-only privileged teacher signals aligned by exact row_id."""
+        with np.load(path, allow_pickle=False) as teacher:
+            t_rows = teacher["row_id"].astype(np.int64)
+            lookup = {int(r): k for k, r in enumerate(t_rows)}
+            my_rows = self.source.data.rows[self.indices]
+            missing = [int(r) for r in my_rows if int(r) not in lookup]
+            if missing:
+                raise ValueError(f"LUPI teacher pack missing {len(missing)} train row_ids (first={missing[0]})")
+            pos = np.array([lookup[int(r)] for r in my_rows], dtype=np.int64)
+            self.lupi_probs = teacher["teacher_probs"][pos].astype(np.float16, copy=False)
+            self.lupi_latent_prost = (
+                teacher["latent_prost"][pos].astype(np.float16, copy=False)
+                if "latent_prost" in teacher and teacher["latent_prost"].size > 0 else None
+            )
+            self.lupi_latent_prot = (
+                teacher["latent_prot"][pos].astype(np.float16, copy=False)
+                if "latent_prot" in teacher and teacher["latent_prot"].size > 0 else None
+            )
 
 
 def diagnostic_indices(source, pool, count, cover_labels=True, seed=42):

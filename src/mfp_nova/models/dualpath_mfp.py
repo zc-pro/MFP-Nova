@@ -377,6 +377,7 @@ class GlobalBottleneckPath(nn.Module):
         for block in self.latent_blocks:
             latent = block(latent, latent_mask, memories, masks, geom_rel, motif_weights)
 
+        latent_vec = latent.mean(dim=1)
         queries = self.label_queries.unsqueeze(0).expand(bsz, -1, -1)
         q_mask = torch.ones((bsz, queries.shape[1]), dtype=torch.bool, device=mask.device)
         if self.decoder is not None:
@@ -392,19 +393,20 @@ class GlobalBottleneckPath(nn.Module):
                 return {
                     "logits": bio_out["obs_logits"],
                     "bio_logits": bio_out["bio_logits"],
-                    "latent_logits": self.latent_head(latent.mean(dim=1)),
+                    "latent_logits": self.latent_head(latent_vec),
+                    "latent_vec": latent_vec,
                 }
             logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
-            return {"logits": logits, "latent_logits": self.latent_head(latent.mean(dim=1))}
+            return {"logits": logits, "latent_logits": self.latent_head(latent_vec), "latent_vec": latent_vec}
 
         ev_lat = self.read_latent(queries, latent, q_mask, latent_mask)
         ev_prop = self.read_prop(queries, prop_tokens, q_mask, prop_mask)
         pooled = self.out_norm(queries + ev_lat + ev_prop)
         if self.bio_head is not None:
             bio_out = self.bio_head(pooled)
-            return {"logits": bio_out["obs_logits"], "bio_logits": bio_out["bio_logits"]}
+            return {"logits": bio_out["obs_logits"], "bio_logits": bio_out["bio_logits"], "latent_vec": latent_vec}
         logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
-        return {"logits": logits}
+        return {"logits": logits, "latent_vec": latent_vec}
 
 
 class PureAA34Path(nn.Module):
@@ -465,6 +467,14 @@ def extract_stereo_cap_features(batch):
     return torch.stack([has_d, d_frac, n_has_d, c_has_d, n_ac, c_am], dim=-1)
 
 
+def pu_safe_kd_loss(logits, targets, teacher_probs, max_unlabeled_soft=0.85):
+    """Guide unlabeled positions (y == 0) using calibrated multi-teacher consensus without diluting y == 1."""
+    unlabeled = (targets < 0.5).float()
+    q_soft = teacher_probs.float().clamp(1e-4, float(max_unlabeled_soft))
+    bce = F.binary_cross_entropy_with_logits(logits.float(), q_soft, reduction="none")
+    return (bce * unlabeled).sum() / unlabeled.sum().clamp_min(1.0)
+
+
 class DualPathMFP(nn.Module):
     """Gradient-decoupled local anchor (Path A) + global/heterogeneous bottleneck (Path B) + optional Path C."""
 
@@ -475,7 +485,8 @@ class DualPathMFP(nn.Module):
                  full_branch_rdrop=False, fusion_weights=(0.4, 0.4, 0.2),
                  clean_span_mask=False, b_use_peptide_esm=True,
                  biophysics_v2=False, use_bio_head=False, bio_statistics=None,
-                 use_stereo_gate=False):
+                 use_stereo_gate=False, use_lupi_distill=False,
+                 lupi_prost_dim=256, lupi_prot_dim=256):
         super().__init__()
         self.statistics = statistics
         self.bio_statistics = bio_statistics
@@ -509,6 +520,9 @@ class DualPathMFP(nn.Module):
         self.path_c = PureAA34Path(num_labels, statistics, cnn_channels=cnn_channels, dropout=dropout) if use_aa34_path else None
         self.stereo_gate_a = StereoCapGate(num_labels) if use_stereo_gate else None
         self.stereo_gate_b = StereoCapGate(num_labels) if use_stereo_gate else None
+        self.use_lupi_distill = use_lupi_distill
+        self.kd_prost_proj = nn.Linear(dim, lupi_prost_dim) if (use_lupi_distill and lupi_prost_dim > 0) else None
+        self.kd_prot_proj = nn.Linear(dim, lupi_prot_dim) if (use_lupi_distill and lupi_prot_dim > 0) else None
 
     def branch_parameter_groups(self):
         group_a = list(self.path_a.parameters())
@@ -519,6 +533,10 @@ class DualPathMFP(nn.Module):
         group_b = list(self.path_b.parameters())
         if self.stereo_gate_b is not None:
             group_b.extend(self.stereo_gate_b.parameters())
+        if self.kd_prost_proj is not None:
+            group_b.extend(self.kd_prost_proj.parameters())
+        if self.kd_prot_proj is not None:
+            group_b.extend(self.kd_prot_proj.parameters())
         groups = [group_a, group_b]
         if self.path_c is not None:
             groups.append(list(self.path_c.parameters()))
@@ -569,6 +587,7 @@ class DualPathMFP(nn.Module):
             "path_b_logits": logits_b,
             "path_a_direct": out_a["direct"],
             "path_a_evidence": out_a["evidence_logits"],
+            "path_b_latent_vec": out_b["latent_vec"],
         }
         if self.use_bio_head:
             out["path_a_bio_logits"] = out_a["logits"]
@@ -636,6 +655,22 @@ class DualPathMFP(nn.Module):
                 gamma=settings.get("sym_rank_gamma", 2.0),
                 cooccur_beta=settings.get("sym_rank_beta", 1.0),
             )
+        if self.training and self.use_lupi_distill and batch is not None:
+            feat_terms = []
+            if "teacher_latent_prost" in batch and self.kd_prost_proj is not None:
+                zs = F.normalize(self.kd_prost_proj(output["path_b_latent_vec"].float()), dim=-1)
+                zt = F.normalize(batch["teacher_latent_prost"].float(), dim=-1)
+                feat_terms.append((1.0 - (zs * zt).sum(dim=-1)).mean())
+            if "teacher_latent_prot" in batch and self.kd_prot_proj is not None:
+                zs = F.normalize(self.kd_prot_proj(output["path_b_latent_vec"].float()), dim=-1)
+                zt = F.normalize(batch["teacher_latent_prot"].float(), dim=-1)
+                feat_terms.append((1.0 - (zs * zt).sum(dim=-1)).mean())
+            if feat_terms:
+                terms["lupi_feat"] = sum(feat_terms) / len(feat_terms)
+            if "teacher_probs" in batch:
+                max_soft = settings.get("lupi_max_unlabeled_soft", 0.85)
+                terms["lupi_kd_a"] = pu_safe_kd_loss(output["path_a_logits"], targets, batch["teacher_probs"], max_soft)
+                terms["lupi_kd_b"] = pu_safe_kd_loss(output["path_b_logits"], targets, batch["teacher_probs"], max_soft)
         return terms
 
     def compute_loss(self, batch, settings, return_output=False):
@@ -659,14 +694,19 @@ class DualPathMFP(nn.Module):
             agreement_mean = kl_sum / len(kls)
             agreement_loss = kl_sum if self.full_branch_rdrop else agreement_mean
         bio_w = settings.get("bio_weight", 0.5)
+        lupi_feat_w = settings.get("lupi_feat", 0.25)
+        lupi_kd_w = settings.get("lupi_kd", 0.20)
         loss_a = (terms["path_a_cls"]
                   + bio_w * terms.get("path_a_bio", 0.0)
                   + settings.get("direct", 0.2) * terms["direct"]
-                  + settings.get("evidence", 0.1) * terms["evidence"])
+                  + settings.get("evidence", 0.1) * terms["evidence"]
+                  + lupi_kd_w * terms.get("lupi_kd_a", 0.0))
         loss_b = (terms["path_b_cls"]
                   + bio_w * terms.get("path_b_bio", 0.0)
                   + settings.get("b_latent", 0.15) * terms.get("b_latent", 0.0)
-                  + settings.get("sym_rank", 0.0) * terms.get("sym_rank", 0.0))
+                  + settings.get("sym_rank", 0.0) * terms.get("sym_rank", 0.0)
+                  + lupi_feat_w * terms.get("lupi_feat", 0.0)
+                  + lupi_kd_w * terms.get("lupi_kd_b", 0.0))
         loss_c = terms.get("path_c_cls", 0.0)
         terms["classification"] = 0.5 * (terms["path_a_cls"].detach() + terms["path_b_cls"].detach())
         terms["rdrop"] = agreement_mean.detach() if self.full_branch_rdrop else agreement_mean

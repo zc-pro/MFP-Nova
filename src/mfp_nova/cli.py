@@ -114,6 +114,11 @@ def main(argv=None):
                              help="DualPath-MFP: enable dual-pH charge shift and sliding amphipathic moment tokens")
             sub.add_argument("--stereo-gate", action="store_true",
                              help="DualPath-MFP: enable zero-init D-AA & terminal-cap residual gate on branch logits")
+            sub.add_argument("--lupi-teacher", help="DualPath-MFP: Train-only LUPI privileged teacher NPZ")
+            sub.add_argument("--lupi-feat-weight", type=float,
+                             help="DualPath-MFP: LUPI latent feature cosine alignment weight (default 0.25)")
+            sub.add_argument("--lupi-kd-weight", type=float,
+                             help="DualPath-MFP: LUPI PU-safe unlabeled soft distillation weight (default 0.20)")
             sub.add_argument("--cluster-balance-alpha", type=float,
                              help="Train cluster power-law positive risk exponent (e.g. 0.35)")
             sub.add_argument("--fold-dir", help="Sequence study: share training-only B0 fold checkpoints")
@@ -512,6 +517,23 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--stereo-gate requires --model dualpath_mfp")
                 config.setdefault("model", {})["use_stereo_gate"] = True
+            if getattr(args, "lupi_teacher", None):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--lupi-teacher requires --model dualpath_mfp")
+                import numpy as _np
+                with _np.load(args.lupi_teacher, allow_pickle=False) as _tz:
+                    prost_dim = int(_tz["latent_prost"].shape[-1]) if "latent_prost" in _tz and _tz["latent_prost"].size > 0 else 0
+                    prot_dim = int(_tz["latent_prot"].shape[-1]) if "latent_prot" in _tz and _tz["latent_prot"].size > 0 else 0
+                config.setdefault("model", {}).update(
+                    use_lupi_distill=True, lupi_prost_dim=prost_dim, lupi_prot_dim=prot_dim,
+                )
+                config["train"]["lupi_teacher"] = args.lupi_teacher
+                config.setdefault("loss", {}).setdefault("lupi_feat", 0.25)
+                config.setdefault("loss", {}).setdefault("lupi_kd", 0.20)
+            if getattr(args, "lupi_feat_weight", None) is not None:
+                config.setdefault("loss", {})["lupi_feat"] = args.lupi_feat_weight
+            if getattr(args, "lupi_kd_weight", None) is not None:
+                config.setdefault("loss", {})["lupi_kd"] = args.lupi_kd_weight
             if args.cluster_balance_alpha is not None:
                 config["train"]["cluster_balance_alpha"] = args.cluster_balance_alpha
             if args.patience is not None:
