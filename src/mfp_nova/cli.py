@@ -112,6 +112,8 @@ def main(argv=None):
             sub.add_argument("--bio-weight", type=float, help="DualPath-MFP: Fine39-Bio loss weight (default 0.5)")
             sub.add_argument("--biophysics-v2", action="store_true",
                              help="DualPath-MFP: enable dual-pH charge shift and sliding amphipathic moment tokens")
+            sub.add_argument("--stereo-gate", action="store_true",
+                             help="DualPath-MFP: enable zero-init D-AA & terminal-cap residual gate on branch logits")
             sub.add_argument("--cluster-balance-alpha", type=float,
                              help="Train cluster power-law positive risk exponent (e.g. 0.35)")
             sub.add_argument("--fold-dir", help="Sequence study: share training-only B0 fold checkpoints")
@@ -506,6 +508,10 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--biophysics-v2 requires --model dualpath_mfp")
                 config.setdefault("model", {})["biophysics_v2"] = True
+            if getattr(args, "stereo_gate", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--stereo-gate requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_stereo_gate"] = True
             if args.cluster_balance_alpha is not None:
                 config["train"]["cluster_balance_alpha"] = args.cluster_balance_alpha
             if args.patience is not None:

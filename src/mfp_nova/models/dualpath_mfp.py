@@ -423,6 +423,48 @@ class PureAA34Path(nn.Module):
         return {"logits": self.classifier(pooled)}
 
 
+class StereoCapGate(nn.Module):
+    """Zero-initialized explicit D-amino-acid & terminal-cap residual modulation on 39-class logits."""
+
+    def __init__(self, num_labels, hidden=32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(6, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, num_labels),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, features):
+        return self.net(features)
+
+
+def extract_stereo_cap_features(batch):
+    """Extract 6D deterministic stereochemical & terminal-cap vector [has_D, D_frac, N_D, C_D, N_ac, C_am]."""
+    mask = batch["mask"]
+    bsz = mask.shape[0]
+    valid_len = mask.sum(dim=1).clamp_min(1).float()
+    d = batch.get("d")
+    if d is not None:
+        d_valid = (d > 0) & mask
+        has_d = d_valid.any(dim=1).float()
+        d_frac = d_valid.sum(dim=1).float() / valid_len
+        n_has_d = d_valid[:, 0].float()
+        last_idx = (mask.sum(dim=1) - 1).clamp_min(0)
+        c_has_d = d_valid.gather(1, last_idx.unsqueeze(1)).squeeze(1).float()
+    else:
+        zeros = mask.new_zeros((bsz,), dtype=torch.float32)
+        has_d = d_frac = n_has_d = c_has_d = zeros
+    caps = batch.get("terminal_caps")
+    if caps is not None:
+        n_ac = caps[:, 0].float()
+        c_am = caps[:, 1].float()
+    else:
+        n_ac = c_am = mask.new_zeros((bsz,), dtype=torch.float32)
+    return torch.stack([has_d, d_frac, n_has_d, c_has_d, n_ac, c_am], dim=-1)
+
+
 class DualPathMFP(nn.Module):
     """Gradient-decoupled local anchor (Path A) + global/heterogeneous bottleneck (Path B) + optional Path C."""
 
@@ -432,7 +474,8 @@ class DualPathMFP(nn.Module):
                  b_decoder_depth=0, b_dropout=0.25, span_mask_prob=0.15, use_aa34_path=False,
                  full_branch_rdrop=False, fusion_weights=(0.4, 0.4, 0.2),
                  clean_span_mask=False, b_use_peptide_esm=True,
-                 biophysics_v2=False, use_bio_head=False, bio_statistics=None):
+                 biophysics_v2=False, use_bio_head=False, bio_statistics=None,
+                 use_stereo_gate=False):
         super().__init__()
         self.statistics = statistics
         self.bio_statistics = bio_statistics
@@ -464,12 +507,19 @@ class DualPathMFP(nn.Module):
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
         )
         self.path_c = PureAA34Path(num_labels, statistics, cnn_channels=cnn_channels, dropout=dropout) if use_aa34_path else None
+        self.stereo_gate_a = StereoCapGate(num_labels) if use_stereo_gate else None
+        self.stereo_gate_b = StereoCapGate(num_labels) if use_stereo_gate else None
 
     def branch_parameter_groups(self):
         group_a = list(self.path_a.parameters())
         if self.path_a_gran is not None:
             group_a.extend(self.path_a_gran.parameters())
-        groups = [group_a, list(self.path_b.parameters())]
+        if self.stereo_gate_a is not None:
+            group_a.extend(self.stereo_gate_a.parameters())
+        group_b = list(self.path_b.parameters())
+        if self.stereo_gate_b is not None:
+            group_b.extend(self.stereo_gate_b.parameters())
+        groups = [group_a, group_b]
         if self.path_c is not None:
             groups.append(list(self.path_c.parameters()))
         return groups
@@ -510,6 +560,10 @@ class DualPathMFP(nn.Module):
         else:
             logits_a = out_a["logits"]
         logits_b = out_b["logits"]
+        if self.stereo_gate_a is not None:
+            stereo_feat = extract_stereo_cap_features(shared)
+            logits_a = logits_a + self.stereo_gate_a(stereo_feat)
+            logits_b = logits_b + self.stereo_gate_b(stereo_feat)
         out = {
             "path_a_logits": logits_a,
             "path_b_logits": logits_b,

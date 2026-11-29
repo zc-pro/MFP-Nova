@@ -289,3 +289,41 @@ def test_step_b0_mutex_renorm_and_structured_pair_coupling():
     assert pred_dec[0, 0] and pred_dec[0, 1]
 
 
+def test_step_b1_stereo_cap_gate_zero_init_and_branch_isolation():
+    labels = PeptideData(DATA_ROOT, "fine39").labels
+    rng = np.random.default_rng(21)
+    y = (rng.random((16, 39)) < 0.15).astype(np.float32)
+    y[:, 0] = 1.0
+    stats = label_statistics(y, np.arange(16), labels)
+
+    model = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=2, b_prop_depth=1, b_latent_count=8, b_latent_depth=2,
+        b_decoder_depth=0, use_aa34_path=True, full_branch_rdrop=True,
+        clean_span_mask=True, use_stereo_gate=True,
+    )
+    groups = model.branch_parameter_groups()
+    assert len(groups) == 3
+
+    batch = collate_multimodal([_make_sample(10, seed=1), _make_sample(14, seed=2)])
+    model.eval()
+    with torch.no_grad():
+        from mfp_nova.models.dualpath_mfp import extract_stereo_cap_features
+        s_feat = extract_stereo_cap_features(batch)
+        assert s_feat.shape == (2, 6)
+        assert model.stereo_gate_a(s_feat).abs().max().item() == 0.0
+        assert model.stereo_gate_b(s_feat).abs().max().item() == 0.0
+
+    model.train()
+    loss, _ = model.compute_loss(
+        batch,
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "modality_dropout": 0.0, "rdrop": 0.1, "sym_rank": 0.04},
+    )
+    loss.backward()
+    assert model.stereo_gate_a.net[-1].weight.grad is not None
+    assert model.stereo_gate_b.net[-1].weight.grad is not None
+
+
+
