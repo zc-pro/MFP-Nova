@@ -1,10 +1,105 @@
 # 同类论文模型在 MFP-Nova 数据集上的重训练可行性分析
 
-**2026-11-04，五模型原数据首轮复现已完成，当前研究目标转为 TheraPep 三任务重训练。** 首节给出最新数据核对和适配方案。后面的 V100 章节保留首轮结果与命令，11月2日 TheraPep 分析和编号1–7节为历史判断，涉及可用资产、风险和实施顺序时以最新研究为准。
+**2026-12-01，当前任务为五个同类模型在 `therapeutic_2025_v2` 的 major15／fine39 上重训与独立测试。** 原数据复现及旧版重训已完成。首节给出当前启动方式，后续保留旧版任务和原论文数据的复现方法，旧默认路径不直接用于本轮实验。
 
 V100 的复现目录已迁到 `/home/ubuntu/wuzhencheng/projects/reproduction/`。`PAPER_ROOT` 指向此处，五个作者仓库、`results/`、`therapep_runs/`、`pretrained/` 都在目录内。旧工作树里的 Python 入口仍有原目录默认值，复用时按下文显式传入 `--repo`，SA-MTP 的 `features` 动作同时传入 `--esm2`。本轮已完成的四份 TheraPep48 正式结果见[重训练对比](同类论文-原数据复现与TheraPep重训练对比.md)。已有仓库和结果可直接使用，下面的 clone、补丁应用和训练命令用于复跑对应流程。
 
-## major15 和 fine39 的同类研究对照
+## therapeutic_2025_v2：五模型 × 两任务（2026-12-01）
+
+本轮运行 METFAN、iMFP-LG、AMCL、SA-MTP-single 和 TheraPep-AI，分别重训 `major15`、`fine39`，共 10 项，首轮均为 seed 42。v2 仅重命名 fine39 标签；本地已确认两任务的监督矩阵、序列和簇 ID 与旧版相同，实际序列队列仍是 major15 的 39,478 / 8,534 / 8,187、fine39 的 39,455 / 8,529 / 8,180。它是同一划分上的重新运行，不是新队列或外部泛化实验。METFAN 沿用作者长度规则，各任务少用 1 条超长 Train；Val/Test 不变。
+
+统一使用 `traditional5/global`：每轮只在 Val 拟合全局阈值，按样本 Jaccard（Acc）选权重，同分看 AT，再同分保留早轮；Test 只用该权重和 Val 阈值。保留各论文训练方法，不统一损失或增强。多功能指标现已兼容 v2 的 `<parent>__<subtype>` 名称，独立功能投影与旧版保持一致。
+
+| 模型 | V100 环境 | 日程 | 保留的方法 |
+|---|---|---|---|
+| METFAN | `repro-modern` | 最多 999 轮，耐心 50 | TextCNN＋冻结 ESM2／ProtT5 均值特征及特征优化 |
+| iMFP-LG | `repro-imfp` | 100 轮 | TAPE 微调、标签 GAT、FGM，分类头纳入优化器 |
+| AMCL | `repro-modern` | 200 轮 | 作者 Train 增强、对比损失及 FDL／DBL |
+| SA-MTP-single | `repro-modern` | warm-up 3 轮＋最多 30 轮，耐心 15 | 单序列 PSIPRED＋ESM2＋图；无需 UniRef90 |
+| TheraPep-AI | `repro-modern` | 最多 80 轮，耐心 10 | 作者 5 个 PeptideCNN、AA34、周期位移；独立 BCE 损失均值、成员概率均值 |
+
+TheraPep-AI 使用作者源码构造模型及编码器，不复制到项目。新入口 [therapep_ai_therapep.py](../scripts/paper_repro/therapep_ai_therapep.py) 沿用此前任务适配的 80 长度、AdamW 1e-3、sqrt pos_weight 上限 2、ReduceLROnPlateau；明确属于当前任务的训练适配，非作者原 49 标签权重。源码参考：[model.py](https://github.com/terra-quantum-public/tq-therapep-ai/blob/71c48e96027b25ffa8ac419d54b3540415343ddb/src/therapep_ai/model.py)、[data.py](https://github.com/terra-quantum-public/tq-therapep-ai/blob/71c48e96027b25ffa8ac419d54b3540415343ddb/src/therapep_ai/data.py)。
+
+### V100 准备与启动
+
+本次仅给 V100 命令。先将本轮脚本同步到服务器；不要在正在训练的工作树里更新源码。`BASE` 指已有主项目，`CODE` 为本轮新建的工作树；数据从 `BASE` 读取。本地准备完成不等于已经推送，按下面顺序同步。
+
+本机 PowerShell，仅提交本轮六个文件，推送到独立远程分支：
+
+```powershell
+cd D:\Data\Code\MFP-Nova
+$files = @('scripts/paper_repro/run_clustered.py', 'scripts/paper_repro/run_clustered_v100.sh',
+  'scripts/paper_repro/therapep_ai_therapep.py', 'scripts/paper_repro/summarize_clustered.py',
+  'src/mfp_nova/multimodal.py', 'docs/literature-model-comparison-feasibility.md')
+git add -- @files
+git commit --only -m "Prepare five paper baselines for therapeutic v2 on V100" -- @files
+git push origin HEAD:refs/heads/codex/paper-v2-v100
+```
+
+```bash
+BASE="$HOME/wuzhencheng/projects/MFP-Nova"
+export PAPER_ROOT="$HOME/wuzhencheng/projects/reproduction"
+git -C "$BASE" fetch origin codex/paper-v2-v100
+CODE="$HOME/wuzhencheng/projects/MFP-Nova-paper-v2-$(date +%Y%m%d_%H%M%S)"
+git -C "$BASE" worktree add --detach "$CODE" FETCH_HEAD
+
+# 已有四个复现仓库、补丁、环境和预训练权重继续使用。
+# 第五个仓库若尚无，克隆后固定到本次读取的作者提交。
+if [ ! -d "$PAPER_ROOT/tq-therapep-ai" ]; then
+  git clone https://github.com/terra-quantum-public/tq-therapep-ai.git "$PAPER_ROOT/tq-therapep-ai"
+  git -C "$PAPER_ROOT/tq-therapep-ai" checkout 71c48e96027b25ffa8ac419d54b3540415343ddb
+fi
+
+export PAPER_DATA="$BASE/data/therapeutic_2025_v2"
+export PAPER_MODERN="$HOME/.conda/envs/repro-modern/bin/python"
+export PAPER_IMFP="$HOME/.conda/envs/repro-imfp/bin/python"
+export PAPER_TASKS="major15 fine39"
+export PAPER_SEED=42
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+
+export PAPER_OUT="$CODE/runs/paper_v2_traditional5_s42_$(date +%Y%m%d_%H%M%S)"
+
+# 填已获分配的四张卡号；各任务内部都使用逻辑 cuda:0。
+bash "$CODE/scripts/paper_repro/run_clustered_v100.sh" 1 2 3 4
+# 如果有第五张卡，改用下行；两行只执行一行。
+# bash "$CODE/scripts/paper_repro/run_clustered_v100.sh" 1 2 3 4 5
+
+cat "$PAPER_OUT/jobs.tsv"
+tail -n 25 -F "$PAPER_OUT"/*.log
+```
+
+五卡分别安排 iMFP-LG、METFAN、SA-MTP-single、AMCL、TheraPep-AI。四卡时前三者独占卡，第四张先跑 AMCL 的两任务，再跑 TheraPep-AI 的两任务。每个模型在自己的 GPU 上先 major15 后 fine39。脚本使用绝对 Python 路径和 nohup，关闭 SSH 后可继续运行；Ctrl+C 只退出 `tail`。不创建或升级 Conda 环境，不自动选择共享 GPU。
+
+`data/` 不通过 Git 同步。V100 已有完整 v2 时直接使用；若尚无，可将本机打包的 `therapeutic_2025_v2_sequence_inputs.zip` 通过 UU/SFTP 传入服务器，再 `unzip -n <包路径> -d "$BASE/data"`。这个小包仅含本轮序列模型必需的 `arrays/sequences.npz`、两任务 `dataset.npz`／标签／类别分布及数据说明；不包含理化、三维结构等其他模态，不能当作完整多模态 v2 迁移包。
+
+若旧 major15 的 SA-MTP-single 缓存已完成，可在启动前设置：
+
+```bash
+export PAPER_SA_FEATURE_SOURCE="$PAPER_ROOT/clustered_runs/traditional5_seed42_20261112_115430/SA-MTP-single/major15"
+```
+
+只复用固定的单序列 SS2、ESM2 和图，不复用训练权重。新输入沿用旧查询 ID，训练器会核对查询 ID、序列与顺序；v2 标签与监督从新数据读取。不设该变量则生成新特征，共用一份 major15 缓存供 fine39 使用。
+
+### 进度与完整结果导出
+
+```bash
+nvidia-smi
+cat "$PAPER_OUT/jobs.tsv"
+tail -n 20 "$PAPER_OUT"/*.log
+find "$PAPER_OUT" -name comparison.json -print
+
+# 训练期间：汇总已完成的模型/任务，不打包。
+"$PAPER_MODERN" "$CODE/scripts/paper_repro/summarize_clustered.py" \
+  --output "$PAPER_OUT" --data-root "$PAPER_DATA" --no-archive
+
+# 十项全部完成后：生成汇总和小型结果包。
+"$PAPER_MODERN" "$CODE/scripts/paper_repro/summarize_clustered.py" \
+  --output "$PAPER_OUT" --data-root "$PAPER_DATA"
+```
+
+输出集中在本批 `runs/<实验名>_<时间戳>/`：每个模型/任务有独立 `task.json`、训练子目录、最佳权重、`comparison.json` 和 Val/Test 概率。汇总脚本读取保存的预测，核对当前队列的 row_id、标签顺序和目标后计算完整指标，不重新训练或拟合阈值；`summary.json` 保存原始比例，`metrics.csv` 的 `_pct` 列为百分数，包含 traditional5、Macro/Micro AP/F1、Tail-AP 和多功能检测 F1。`results.zip` 包含指标、配置、日志和预测，不含权重或 PLM 特征缓存。完成计数应为 **10 项训练、20 条 Val/Test 汇总记录**。
+
+## major15 和 fine39 的同类研究对照（旧版数据）
 
 使用 `data/therapeutic_2025` 的原样本掩码、可用的规范化序列和既有簇划分。各作者模型的输入沿用其序列字母表，小写 D 残基转为对应的大写氨基酸。保持数据行、ID、标签顺序和集合归属。METFAN 保留原长度规则，每个任务只少用 1 条超过 50 残基的 Train 样本，Val 和 Test 完整保留。AMCL 仅增强 Train，去除与 Val 或 Test 序列完全相同的生成样本。
 

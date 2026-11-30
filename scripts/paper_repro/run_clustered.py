@@ -1,5 +1,6 @@
 """Run one reproduced method on major15 and fine39 with traditional5 evaluation."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +10,8 @@ import sys
 
 KIT = Path(__file__).resolve().parent
 PROJECT = KIT.parents[1]
-MODELS = {"METFAN": "metfan", "iMFP-LG": "imfp", "AMCL": "amcl", "SA-MTP-single": "sa_mtp"}
+MODELS = {"METFAN": "metfan", "iMFP-LG": "imfp", "AMCL": "amcl", "SA-MTP-single": "sa_mtp",
+          "TheraPep-AI": "therapep_ai"}
 TASKS = ("major15", "fine39")
 
 
@@ -24,8 +26,13 @@ def main():
     parser.add_argument("--data-root", type=Path, default=PROJECT / "data/therapeutic_2025")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
     parser.add_argument("--epochs", type=int, help="Override the author's maximum training schedule")
     parser.add_argument("--ss2-source", type=Path, help="SA-MTP-single SS2 files from the major15 query export")
+    parser.add_argument("--sa-feature-source", type=Path,
+                        help="Completed SA-MTP output; reuse sequence-only ESM2/SS2/graphs, never weights")
+    parser.add_argument("--psipred-prefix", type=Path,
+                        default=Path.home() / ".conda/envs/repro-features")
     args = parser.parse_args()
     if args.paper_root is None:
         parser.error("Pass --paper-root or set PAPER_ROOT")
@@ -41,27 +48,33 @@ def main():
 
     if args.model == "SA-MTP-single":
         repo = root / "SA-MTP"
-        shared = output / "major15"
-        query_source = output / "major15_inputs"
-        for task in TASKS:
+        shared = output / args.tasks[0]
+        query_source = output / f"{args.tasks[0]}_inputs"
+        feature_source = args.sa_feature_source.resolve() if args.sa_feature_source else None
+        if feature_source is not None:
+            query_source = Path(json.loads((feature_source / "task.json").read_text(encoding="utf-8"))["input"])
+        for task in args.tasks:
             inputs = output / f"{task}_inputs"
-            query_args = [] if task == "major15" else ["--query-source", query_source]
+            query_args = [] if inputs == query_source else ["--query-source", query_source]
             run("structure_inputs.py", "--task", task, "--data-root", data, "--output", inputs, *query_args)
             run(script, "prepare", "--repo", repo, "--input", inputs, "--output", output / task)
-        if args.ss2_source is None:
-            run(script, "ss2", "--repo", repo, "--output", shared)
-        else:
-            shutil.copytree(args.ss2_source, shared / "ss2")
-        run(script, "features", "--repo", repo, "--output", shared, "--esm2",
-            root / "pretrained/esm2_t33_650M_UR50D")
-        run(script, "graphs", "--repo", repo, "--output", shared)
-        for task in TASKS:
-            feature_args = [] if task == "major15" else ["--feature-source", shared]
+        if feature_source is None:
+            if args.ss2_source is None:
+                run(script, "ss2", "--repo", repo, "--output", shared,
+                    "--psipred-prefix", args.psipred_prefix)
+            else:
+                shutil.copytree(args.ss2_source, shared / "ss2")
+            run(script, "features", "--repo", repo, "--output", shared, "--esm2",
+                root / "pretrained/esm2_t33_650M_UR50D")
+            run(script, "graphs", "--repo", repo, "--output", shared)
+        for task in args.tasks:
+            source = feature_source or shared
+            feature_args = [] if output / task == source else ["--feature-source", source]
             run(script, "train", "--repo", repo, "--output", output / task, *train_args, *feature_args)
         return
 
-    repo = root / args.model
-    for task in TASKS:
+    repo = root / ("tq-therapep-ai" if args.model == "TheraPep-AI" else args.model)
+    for task in args.tasks:
         run_dir = output / task
         prepare_args = ["--seed", args.seed] if args.model == "AMCL" else []
         run(script, "prepare", "--repo", repo, "--task", task, "--data-root", data,

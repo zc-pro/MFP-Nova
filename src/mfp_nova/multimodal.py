@@ -125,7 +125,8 @@ def function_projection(labels, track):
     projection = np.zeros((len(labels), len(axes)), np.float32)
     for i, name in enumerate(labels):
         base = name.removesuffix("__unknown")
-        axis = base if track == "major15" or base in axes else children.get(base)
+        parent = name.split("__", 1)[0]
+        axis = parent if parent in axes else children.get(base)
         if axis is None and "cancer" in base:
             axis = "anticancer"
         if axis is None:
