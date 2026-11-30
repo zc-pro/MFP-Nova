@@ -10,7 +10,7 @@ from ..consistency import bernoulli_rdrop
 from ..pharmafield_probe import BioGranularityAdapter, BioGranularityResidualHead, fine39_bio_supervision_loss
 from ..research_layers import (
     Attention, FeedForward, TransformerBlock, masked_mean,
-    observed_label_loss, symmetric_pu_ranking_loss, training_views,
+    observed_label_loss, symmetric_pu_ranking_loss, training_views, unknown_unmeasured_mask,
 )
 from .helixset import LatentFusionBlock, MotifPyramid, SetDecoderBlock
 from .theraset import MotifCNN, TheraSet, dual_terminal_features, motif_classifier, residue_encoding
@@ -467,9 +467,11 @@ def extract_stereo_cap_features(batch):
     return torch.stack([has_d, d_frac, n_has_d, c_has_d, n_ac, c_am], dim=-1)
 
 
-def pu_safe_kd_loss(logits, targets, teacher_probs, max_unlabeled_soft=0.85):
+def pu_safe_kd_loss(logits, targets, teacher_probs, max_unlabeled_soft=0.85, cell_weights=None):
     """Guide unlabeled positions (y == 0) using calibrated multi-teacher consensus without diluting y == 1."""
     unlabeled = (targets < 0.5).float()
+    if cell_weights is not None:
+        unlabeled = unlabeled * cell_weights.float()
     q_soft = teacher_probs.float().clamp(1e-4, float(max_unlabeled_soft))
     bce = F.binary_cross_entropy_with_logits(logits.float(), q_soft, reduction="none")
     return (bce * unlabeled).sum() / unlabeled.sum().clamp_min(1.0)
@@ -624,6 +626,8 @@ class DualPathMFP(nn.Module):
     def _branch_terms(self, output, targets, settings, batch=None):
         weak_a = settings.get("unlabeled_weight", 0.3)
         weak_b = settings.get("b_unlabeled_weight", weak_a)
+        unknown_aware = bool(settings.get("unknown_aware_pu", False))
+        unknown_scale = float(settings.get("unknown_child_scale", 0.25))
         pos_mult = batch.get("positive_multiplier") if (batch is not None and self.training) else None
         has_bio = (
             self.use_bio_head
@@ -637,15 +641,21 @@ class DualPathMFP(nn.Module):
 
         terms = {
             "path_a_cls": observed_label_loss(output["path_a_logits"], targets, self.statistics, weak_a,
-                                              positive_multiplier=pos_mult),
+                                              positive_multiplier=pos_mult,
+                                              unknown_aware=unknown_aware, unknown_child_scale=unknown_scale),
             "direct": observed_label_loss(output["path_a_direct"], bio_target,
                                           bio_stats if has_bio else self.statistics, weak_a,
-                                          mask=bio_mask, positive_multiplier=pos_mult),
+                                          mask=bio_mask, positive_multiplier=pos_mult,
+                                          unknown_aware=unknown_aware and not has_bio,
+                                          unknown_child_scale=unknown_scale),
             "evidence": observed_label_loss(output["path_a_evidence"], bio_target,
                                             bio_stats if has_bio else self.statistics, weak_a,
-                                            mask=bio_mask, positive_multiplier=pos_mult),
+                                            mask=bio_mask, positive_multiplier=pos_mult,
+                                            unknown_aware=unknown_aware and not has_bio,
+                                            unknown_child_scale=unknown_scale),
             "path_b_cls": observed_label_loss(output["path_b_logits"], targets, self.statistics, weak_b,
-                                              positive_multiplier=pos_mult),
+                                              positive_multiplier=pos_mult,
+                                              unknown_aware=unknown_aware, unknown_child_scale=unknown_scale),
         }
         if has_bio:
             terms["path_a_bio"] = fine39_bio_supervision_loss(
@@ -658,10 +668,12 @@ class DualPathMFP(nn.Module):
             terms["b_latent"] = observed_label_loss(
                 output["path_b_latent"], bio_target, bio_stats if has_bio else self.statistics,
                 weak_b, mask=bio_mask, positive_multiplier=pos_mult,
+                unknown_aware=unknown_aware and not has_bio, unknown_child_scale=unknown_scale,
             )
         if "path_c_logits" in output:
             terms["path_c_cls"] = observed_label_loss(output["path_c_logits"], targets, self.statistics, weak_a,
-                                                      positive_multiplier=pos_mult)
+                                                      positive_multiplier=pos_mult,
+                                                      unknown_aware=unknown_aware, unknown_child_scale=unknown_scale)
         if settings.get("sym_rank", 0.0) > 0.0:
             terms["sym_rank"] = symmetric_pu_ranking_loss(
                 output["path_b_logits"], targets, self.statistics,
@@ -670,6 +682,7 @@ class DualPathMFP(nn.Module):
                 neg_margin=settings.get("sym_rank_neg_margin", -0.5),
                 gamma=settings.get("sym_rank_gamma", 2.0),
                 cooccur_beta=settings.get("sym_rank_beta", 1.0),
+                unknown_aware=unknown_aware,
             )
         if self.training and self.use_lupi_distill and batch is not None:
             feat_terms = []
@@ -685,8 +698,16 @@ class DualPathMFP(nn.Module):
                 terms["lupi_feat"] = sum(feat_terms) / len(feat_terms)
             if "teacher_probs" in batch:
                 max_soft = settings.get("lupi_max_unlabeled_soft", 0.85)
-                terms["lupi_kd_a"] = pu_safe_kd_loss(output["path_a_logits"], targets, batch["teacher_probs"], max_soft)
-                terms["lupi_kd_b"] = pu_safe_kd_loss(output["path_b_logits"], targets, batch["teacher_probs"], max_soft)
+                kd_weights = (
+                    torch.where(unknown_unmeasured_mask(targets, self.statistics), unknown_scale, 1.0)
+                    if unknown_aware else None
+                )
+                terms["lupi_kd_a"] = pu_safe_kd_loss(
+                    output["path_a_logits"], targets, batch["teacher_probs"], max_soft, cell_weights=kd_weights,
+                )
+                terms["lupi_kd_b"] = pu_safe_kd_loss(
+                    output["path_b_logits"], targets, batch["teacher_probs"], max_soft, cell_weights=kd_weights,
+                )
         return terms
 
     def compute_loss(self, batch, settings, return_output=False):

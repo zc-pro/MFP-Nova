@@ -389,7 +389,29 @@ def reconstruction_loss(output, original, hidden):
     return total
 
 
-def unlabeled_weights(targets, statistics, unknown_weight=.3):
+_UNKNOWN_CHILD_CACHE = {}
+
+
+def _unknown_child_tensor(statistics, device):
+    from .bio_taxonomy import unknown_unmeasured_child_matrix
+
+    key = tuple(statistics["labels"])
+    cached = _UNKNOWN_CHILD_CACHE.get(key)
+    if cached is None:
+        cached = unknown_unmeasured_child_matrix(key)
+        _UNKNOWN_CHILD_CACHE[key] = cached
+    return torch.as_tensor(cached, device=device, dtype=torch.float32)
+
+
+def unknown_unmeasured_mask(targets, statistics):
+    """Boolean [B, C] mask of unannotated labels that are unmeasured children of a positive __unknown parent."""
+    if not any(label.endswith("__unknown") for label in statistics["labels"]):
+        return torch.zeros_like(targets, dtype=torch.bool)
+    mat = _unknown_child_tensor(statistics, targets.device)
+    return ((targets > 0.5).float() @ mat > 0.5) & (targets < 0.5)
+
+
+def unlabeled_weights(targets, statistics, unknown_weight=.3, unknown_aware=False, unknown_child_scale=.25):
     """Shared missing-label semantics for pointwise and annotation-set losses."""
     weak_weight = torch.full_like(targets, unknown_weight)
     if "therapep_background_index" in statistics:
@@ -400,16 +422,21 @@ def unlabeled_weights(targets, statistics, unknown_weight=.3):
         weak_weight[:, flag] = 1.
     labels = statistics["labels"]
     if any(label.endswith("__unknown") for label in labels):
-        from .multimodal import function_projection
-        projection = torch.tensor(function_projection(labels, "fine39"), device=targets.device)
-        unknown = torch.tensor([label.endswith("__unknown") for label in labels], device=targets.device)
-        unknown_parent = (targets*unknown)@projection
-        ambiguous = (unknown_parent@projection.T)>0
-        weak_weight = torch.where(ambiguous & ~unknown, weak_weight*.25, weak_weight)
+        if unknown_aware:
+            ambiguous = unknown_unmeasured_mask(targets, statistics)
+            weak_weight = torch.where(ambiguous, weak_weight * float(unknown_child_scale), weak_weight)
+        else:
+            from .multimodal import function_projection
+            projection = torch.tensor(function_projection(labels, "fine39"), device=targets.device)
+            unknown = torch.tensor([label.endswith("__unknown") for label in labels], device=targets.device)
+            unknown_parent = (targets*unknown)@projection
+            ambiguous = (unknown_parent@projection.T)>0
+            weak_weight = torch.where(ambiguous & ~unknown, weak_weight*.25, weak_weight)
     return weak_weight
 
 
-def observed_label_loss(logits, targets, statistics, unknown_weight=.3, mask=None, positive_multiplier=None):
+def observed_label_loss(logits, targets, statistics, unknown_weight=.3, mask=None, positive_multiplier=None,
+                        unknown_aware=False, unknown_child_scale=.25):
     """ASL with explicitly weak unlabeled terms; no confirmed-negative claim."""
     logits = logits.float()
     positive_weight = torch.as_tensor(statistics["positive_weights"], device=logits.device)
@@ -418,7 +445,8 @@ def observed_label_loss(logits, targets, statistics, unknown_weight=.3, mask=Non
     pos = -F.logsigmoid(logits)*targets*positive_weight
     if positive_multiplier is not None:
         pos = pos * positive_multiplier
-    weak_weight = unlabeled_weights(targets, statistics, unknown_weight)
+    weak_weight = unlabeled_weights(targets, statistics, unknown_weight,
+                                    unknown_aware=unknown_aware, unknown_child_scale=unknown_child_scale)
     neg = -negative.clamp_min(1e-8).log()*(1-negative).square().detach()*(1-targets)*weak_weight
     values = pos+neg
     return (values*mask).sum()/mask.sum().clamp_min(1) if mask is not None else values.mean()
@@ -458,7 +486,7 @@ def anchored_pu_ranking_loss(logits, targets, statistics, cooccur_beta=0.0, marg
 
 
 def symmetric_pu_ranking_loss(logits, targets, statistics, top_k=3, pos_margin=0.5, neg_margin=-0.5,
-                              gamma=2.0, cooccur_beta=1.0):
+                              gamma=2.0, cooccur_beta=1.0, unknown_aware=False):
     """Zero-centered symmetric Top-K PU ranking loss with overflow-safe logsumexp.
 
     - Mean over recorded positives |P| and top-K hardest unannotated candidates balances
@@ -477,9 +505,15 @@ def symmetric_pu_ranking_loss(logits, targets, statistics, top_k=3, pos_margin=0
     pos_loss = torch.logsumexp(torch.cat([zeros, pos_terms], dim=-1), dim=-1) / gamma
     pos_loss = pos_loss * pos_mask.any(dim=-1).float()
 
-    if cooccur_beta > 0.0 and "cond_cooccurrence" in statistics:
-        cond = torch.as_tensor(statistics["cond_cooccurrence"], device=logits.device, dtype=torch.float32)
-        max_co = (pos_mask.unsqueeze(-1).float() * cond.unsqueeze(0)).amax(dim=1)
+    if cooccur_beta > 0.0 and ("cond_cooccurrence" in statistics or unknown_aware):
+        if "cond_cooccurrence" in statistics:
+            cond = torch.as_tensor(statistics["cond_cooccurrence"], device=logits.device, dtype=torch.float32)
+            max_co = (pos_mask.unsqueeze(-1).float() * cond.unsqueeze(0)).amax(dim=1)
+        else:
+            max_co = torch.zeros_like(logits)
+        if unknown_aware:
+            unmeasured = unknown_unmeasured_mask(targets, statistics).float()
+            max_co = torch.maximum(max_co, unmeasured)
         adjusted_neg = logits - cooccur_beta * max_co
     else:
         adjusted_neg = logits

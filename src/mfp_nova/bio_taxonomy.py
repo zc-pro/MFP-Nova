@@ -111,6 +111,26 @@ def granularity_mutex_matrix(labels, include_growth=False):
     return mutex
 
 
+def unknown_unmeasured_child_matrix(labels):
+    """Directed [C, C] boolean matrix M[u, s] where __unknown label u leaves child/subsumed s unmeasured."""
+    labels = [str(x) for x in labels]
+    if not any(lbl.endswith("__unknown") for lbl in labels):
+        return np.zeros((len(labels), len(labels)), dtype=bool)
+    spec = fine39_hierarchy_spec(labels)
+    c = len(spec["labels"])
+    mat = np.zeros((c, c), dtype=bool)
+    for fam in spec["families"]:
+        u = fam["unknown_idx"]
+        subs = fam["subtype_indices"]
+        if u is not None and subs:
+            for s in subs:
+                mat[u, s] = True
+    am_u = spec["am_unknown_idx"]
+    for s in spec["am_member_indices"]:
+        mat[am_u, s] = True
+    return mat
+
+
 def build_fine39_bio_targets(data_root, include_omitted_parent_positives=True):
     """Construct biologically consistent Fine39-Bio (Y_bio, M_obs) aligned to Fine39.
 

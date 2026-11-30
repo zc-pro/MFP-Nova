@@ -475,6 +475,67 @@ def test_fit_b0_decision_and_lupi_export_task_calibration(tmp_path):
         assert (pred.sum(axis=1) >= 1).all()
 
 
+def test_direction_2a_unknown_aware_pu_losses_and_v2_equivalence():
+    import json
+    from mfp_nova.bio_taxonomy import unknown_unmeasured_child_matrix
+    from mfp_nova.models.dualpath_mfp import pu_safe_kd_loss
+    from mfp_nova.research_layers import symmetric_pu_ranking_loss, unlabeled_weights, unknown_unmeasured_mask
+
+    v1 = PeptideData(DATA_ROOT, "fine39")
+    v2 = PeptideData("data/therapeutic_2025_v2", "fine39")
+    m1 = unknown_unmeasured_child_matrix(v1.labels)
+    m2 = unknown_unmeasured_child_matrix(v2.labels)
+    assert np.array_equal(m1, m2)
+    assert int(m1.sum()) == 34
+
+    stats = label_statistics(v2.y[v2.indices("train")], v2.clusters[v2.indices("train")], v2.labels)
+    idx_am_u = v2.labels.index("antimicrobial__unknown")
+    idx_gp = v2.labels.index("antibacterial__anti_gram+")
+    idx_af = v2.labels.index("antifungal")
+    idx_ab_u = v2.labels.index("antibacterial__unknown")
+    idx_cancer_u = v2.labels.index("anticancer__unknown")
+
+    # Sample 0: antimicrobial__unknown=1 -> antibacterial__anti_gram+, antifungal, antibacterial__unknown unmeasured;
+    # Sample 1: antibacterial__anti_gram+=1 -> antibacterial__unknown & antimicrobial__unknown stay strict literal 0 (1.0x).
+    y = torch.zeros((2, 39), dtype=torch.float32)
+    y[0, idx_am_u] = 1.0
+    y[1, idx_gp] = 1.0
+
+    w_legacy = unlabeled_weights(y, stats, unknown_weight=0.4, unknown_aware=False)
+    w_aware = unlabeled_weights(y, stats, unknown_weight=0.4, unknown_aware=True, unknown_child_scale=0.25)
+    assert torch.isclose(w_legacy[0, idx_gp], torch.tensor(0.4))  # legacy missed antimicrobial__unknown cross-axis
+    assert torch.isclose(w_aware[0, idx_gp], torch.tensor(0.1))   # 0.4 * 0.25
+    assert torch.isclose(w_aware[0, idx_af], torch.tensor(0.1))
+    assert torch.isclose(w_aware[0, idx_ab_u], torch.tensor(0.1))
+    assert torch.isclose(w_aware[0, idx_cancer_u], torch.tensor(0.4))
+    assert torch.isclose(w_aware[1, idx_ab_u], torch.tensor(0.4))
+    assert torch.isclose(w_aware[1, idx_am_u], torch.tensor(0.4))
+    # Verify statistics dict remains pure JSON-serializable (no cached ndarray mutation).
+    json.dumps(stats)
+
+    # sym_rank with unknown_aware=True protects unmeasured children under antimicrobial__unknown / antibacterial__unknown.
+    logits_base = torch.zeros((1, 39), dtype=torch.float32)
+    logits_base[0, idx_am_u] = 1.2
+    logits_base[0, idx_gp] = 0.8
+    y_single = y[:1]
+
+    l_off = logits_base.clone().requires_grad_(True)
+    symmetric_pu_ranking_loss(l_off, y_single, stats, top_k=3, cooccur_beta=1.5, unknown_aware=False).backward()
+    l_on = logits_base.clone().requires_grad_(True)
+    symmetric_pu_ranking_loss(l_on, y_single, stats, top_k=3, cooccur_beta=1.5, unknown_aware=True).backward()
+    assert l_on.grad[0, idx_gp].item() < l_off.grad[0, idx_gp].item()
+
+    # pu_safe_kd_loss with cell_weights scales down unmeasured child KD penalty.
+    t_probs = torch.full((1, 39), 0.05)
+    kd_w = torch.where(unknown_unmeasured_mask(y_single, stats), 0.25, 1.0)
+    k_off = logits_base.clone().requires_grad_(True)
+    pu_safe_kd_loss(k_off, y_single, t_probs).backward()
+    k_on = logits_base.clone().requires_grad_(True)
+    pu_safe_kd_loss(k_on, y_single, t_probs, cell_weights=kd_w).backward()
+    assert abs(k_on.grad[0, idx_gp].item()) < abs(k_off.grad[0, idx_gp].item())
+
+
+
 
 
 

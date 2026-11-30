@@ -119,6 +119,10 @@ def main(argv=None):
                              help="DualPath-MFP: LUPI latent feature cosine alignment weight (default 0.25)")
             sub.add_argument("--lupi-kd-weight", type=float,
                              help="DualPath-MFP: LUPI PU-safe unlabeled soft distillation weight (default 0.20)")
+            sub.add_argument("--unknown-aware-pu", action="store_true",
+                             help="DualPath-MFP: fix antimicrobial__unknown, sym_rank, and LUPI KD unmeasured-subtype blind spots")
+            sub.add_argument("--unknown-child-scale", type=float,
+                             help="DualPath-MFP: negative/KD weight multiplier on unmeasured __unknown children (default 0.25)")
             sub.add_argument("--esm-tail-layer", type=int,
                              help="DualPath-MFP: enable DualAdapterESMTail LoRA from prefix layer (e.g. 29)")
             sub.add_argument("--esm-lr", type=float,
@@ -538,6 +542,14 @@ def main(argv=None):
                 config.setdefault("loss", {})["lupi_feat"] = args.lupi_feat_weight
             if getattr(args, "lupi_kd_weight", None) is not None:
                 config.setdefault("loss", {})["lupi_kd"] = args.lupi_kd_weight
+            if getattr(args, "unknown_aware_pu", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--unknown-aware-pu requires --model dualpath_mfp")
+                config.setdefault("loss", {})["unknown_aware_pu"] = True
+            if getattr(args, "unknown_child_scale", None) is not None:
+                if args.model != DUALPATH_MFP:
+                    parser.error("--unknown-child-scale requires --model dualpath_mfp")
+                config.setdefault("loss", {})["unknown_child_scale"] = args.unknown_child_scale
             if getattr(args, "esm_tail_layer", None) is not None:
                 if args.model != DUALPATH_MFP:
                     parser.error("--esm-tail-layer requires --model dualpath_mfp")
