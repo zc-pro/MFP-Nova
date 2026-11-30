@@ -1365,15 +1365,19 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
                 if prev_b is None or j_b > prev_b["jaccard"]:
                     if br == "a":
                         prefixes = ("path_a.", "path_a_gran.", "stereo_gate_a.")
+                        extra_tag = ".lora_a_"
                     elif br == "b":
                         prefixes = ("path_b.", "stereo_gate_b.", "kd_prost_proj.", "kd_prot_proj.")
+                        extra_tag = ".lora_b_"
                     else:
                         prefixes = (f"path_{br}.",)
+                        extra_tag = None
                     branch_best[br] = {
                         "jaccard": j_b,
                         "epoch": epoch,
                         "weight_source": validation_weights,
-                        "state": {k: v.detach().cpu().clone() for k, v in src_state.items() if k.startswith(prefixes)},
+                        "state": {k: v.detach().cpu().clone() for k, v in src_state.items()
+                                  if k.startswith(prefixes) or (extra_tag is not None and extra_tag in k)},
                     }
         groups = evaluate_groups(y, probabilities, validation_groups, fixed_threshold, source.statistics["labels"]["support"],
                                  source.statistics["function_projection"], predicted)

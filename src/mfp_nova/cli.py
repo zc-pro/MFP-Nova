@@ -119,6 +119,10 @@ def main(argv=None):
                              help="DualPath-MFP: LUPI latent feature cosine alignment weight (default 0.25)")
             sub.add_argument("--lupi-kd-weight", type=float,
                              help="DualPath-MFP: LUPI PU-safe unlabeled soft distillation weight (default 0.20)")
+            sub.add_argument("--esm-tail-layer", type=int,
+                             help="DualPath-MFP: enable DualAdapterESMTail LoRA from prefix layer (e.g. 29)")
+            sub.add_argument("--esm-lr", type=float,
+                             help="Override LoRA tail learning rate (default 5e-5 when --esm-tail-layer is set)")
             sub.add_argument("--cluster-balance-alpha", type=float,
                              help="Train cluster power-law positive risk exponent (e.g. 0.35)")
             sub.add_argument("--fold-dir", help="Sequence study: share training-only B0 fold checkpoints")
@@ -534,6 +538,22 @@ def main(argv=None):
                 config.setdefault("loss", {})["lupi_feat"] = args.lupi_feat_weight
             if getattr(args, "lupi_kd_weight", None) is not None:
                 config.setdefault("loss", {})["lupi_kd"] = args.lupi_kd_weight
+            if getattr(args, "esm_tail_layer", None) is not None:
+                if args.model != DUALPATH_MFP:
+                    parser.error("--esm-tail-layer requires --model dualpath_mfp")
+                enc = config["encoder"]
+                config["encoder"]["representation_layer"] = args.esm_tail_layer
+                config.setdefault("model", {})["esm_tail"] = {
+                    "name": enc["name"],
+                    "revision": enc["revision"],
+                    "representation_layer": args.esm_tail_layer,
+                    "rank": 8,
+                    "alpha": 16,
+                    "dropout": 0.1,
+                }
+                config["train"].setdefault("esm_learning_rate", 5e-5)
+            if getattr(args, "esm_lr", None) is not None:
+                config["train"]["esm_learning_rate"] = args.esm_lr
             if args.cluster_balance_alpha is not None:
                 config["train"]["cluster_balance_alpha"] = args.cluster_balance_alpha
             if args.patience is not None:

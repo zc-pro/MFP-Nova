@@ -411,5 +411,32 @@ def test_step_b2_lupi_distillation_losses_and_isolation(tmp_path):
     assert dummy_ds.lupi_latent_prot is None
 
 
+def test_step_b3_dual_adapter_lora_isolation():
+    from mfp_nova.esm_tail import DualAdapterLoRALinear
+
+    base = torch.nn.Linear(16, 16)
+    mod = DualAdapterLoRALinear(base, rank=4, alpha=8, dropout=0.0)
+    x = torch.randn(2, 5, 16)
+
+    # Zero-init B must match frozen base output on both branches.
+    mod.active_branch = "a"
+    ya = mod(x)
+    mod.active_branch = "b"
+    yb = mod(x)
+    with torch.no_grad():
+        y_base = base(x)
+    assert (ya - y_base).abs().max().item() < 1e-6
+    assert (yb - y_base).abs().max().item() < 1e-6
+
+    # Branch-A backward must only update lora_a_*, never lora_b_* or frozen base.
+    mod.zero_grad()
+    mod.active_branch = "a"
+    mod(x).sum().backward()
+    assert mod.lora_a_B.weight.grad is not None and mod.lora_a_B.weight.grad.abs().sum() > 0
+    assert mod.lora_b_B.weight.grad is None and mod.lora_b_A.weight.grad is None
+    assert base.weight.grad is None
+
+
+
 
 

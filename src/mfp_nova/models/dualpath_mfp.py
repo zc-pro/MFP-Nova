@@ -486,7 +486,7 @@ class DualPathMFP(nn.Module):
                  clean_span_mask=False, b_use_peptide_esm=True,
                  biophysics_v2=False, use_bio_head=False, bio_statistics=None,
                  use_stereo_gate=False, use_lupi_distill=False,
-                 lupi_prost_dim=256, lupi_prot_dim=256):
+                 lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None):
         super().__init__()
         self.statistics = statistics
         self.bio_statistics = bio_statistics
@@ -523,6 +523,10 @@ class DualPathMFP(nn.Module):
         self.use_lupi_distill = use_lupi_distill
         self.kd_prost_proj = nn.Linear(dim, lupi_prost_dim) if (use_lupi_distill and lupi_prost_dim > 0) else None
         self.kd_prot_proj = nn.Linear(dim, lupi_prot_dim) if (use_lupi_distill and lupi_prot_dim > 0) else None
+        self.esm_tail = None
+        if esm_tail is not None:
+            from ..esm_tail import DualAdapterESMTail
+            self.esm_tail = DualAdapterESMTail(**esm_tail)
 
     def branch_parameter_groups(self):
         group_a = list(self.path_a.parameters())
@@ -530,6 +534,8 @@ class DualPathMFP(nn.Module):
             group_a.extend(self.path_a_gran.parameters())
         if self.stereo_gate_a is not None:
             group_a.extend(self.stereo_gate_a.parameters())
+        if self.esm_tail is not None:
+            group_a.extend(self.esm_tail.adapter_parameters("a"))
         group_b = list(self.path_b.parameters())
         if self.stereo_gate_b is not None:
             group_b.extend(self.stereo_gate_b.parameters())
@@ -537,6 +543,8 @@ class DualPathMFP(nn.Module):
             group_b.extend(self.kd_prost_proj.parameters())
         if self.kd_prot_proj is not None:
             group_b.extend(self.kd_prot_proj.parameters())
+        if self.esm_tail is not None:
+            group_b.extend(self.esm_tail.adapter_parameters("b"))
         groups = [group_a, group_b]
         if self.path_c is not None:
             groups.append(list(self.path_c.parameters()))
@@ -570,9 +578,15 @@ class DualPathMFP(nn.Module):
         return shared
 
     def forward(self, batch):
-        shared = self._prepare_shared(batch)
-        out_a = self.path_a(shared, return_states=self.use_bio_head)
-        out_b = self.path_b(shared)
+        if self.esm_tail is not None:
+            shared_a = self._prepare_shared({**batch, "esm": self.esm_tail.forward_branch(batch, "a")})
+            shared_b = self._prepare_shared({**batch, "esm": self.esm_tail.forward_branch(batch, "b")})
+            shared = shared_a
+        else:
+            shared = self._prepare_shared(batch)
+            shared_a = shared_b = shared
+        out_a = self.path_a(shared_a, return_states=self.use_bio_head)
+        out_b = self.path_b(shared_b)
         if self.path_a_gran is not None:
             logits_a = self.path_a_gran(out_a["evidence_state"], out_a["global_state"], out_a["logits"])
         else:
