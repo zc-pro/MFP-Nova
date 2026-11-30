@@ -60,8 +60,12 @@ def fine39_hierarchy_spec(labels):
     families = []
     for axis_idx, axis_name in enumerate(BIO_AXES):
         members = np.flatnonzero(proj[:, axis_idx]).tolist()
-        unknown_indices = [i for i in members if labels[i].endswith("__unknown")]
-        subtype_indices = [i for i in members if not labels[i].endswith("__unknown")]
+        if len(members) == 1:
+            unknown_indices = members
+            subtype_indices = []
+        else:
+            unknown_indices = [i for i in members if labels[i].endswith("__unknown")]
+            subtype_indices = [i for i in members if not labels[i].endswith("__unknown")]
         families.append({
             "axis_idx": axis_idx,
             "axis_name": axis_name,

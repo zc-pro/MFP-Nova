@@ -75,17 +75,18 @@ def label_statistics(y, clusters, labels, min_support=20, max_factors=32):
             "observed_prior": ((support + 1)/(len(y)+2)).tolist(), "labels": labels}
 
 
-GRAM_LABELS = ("anti_gram+", "anti_gram_")
+GRAM_LABEL_CANDIDATES = (("anti_gram+", "antibacterial__anti_gram+"), ("anti_gram_", "antibacterial__anti_gram_"))
 
 
 def gram_positive_multipliers(data, mode):
     """Compute Gram positive weights from the full original Train cohort."""
-    columns = [data.labels.index(label) for label in GRAM_LABELS]
+    columns = [next(data.labels.index(c) for c in pair if c in data.labels) for pair in GRAM_LABEL_CANDIDATES]
+    gram_names = [data.labels[col] for col in columns]
     train = data.indices("train")
     targets = data.y[train][:, columns].astype(bool)
     multipliers = np.ones(data.y.shape, dtype=np.float32)
     summary = {}
-    for i, (label, column) in enumerate(zip(GRAM_LABELS, columns)):
+    for i, (label, column) in enumerate(zip(gram_names, columns)):
         positive_rows = train[targets[:, i]]
         dual = targets[targets[:, i], 1 - i]
         _, inverse, counts = np.unique(data.clusters[positive_rows], return_inverse=True, return_counts=True)
@@ -128,7 +129,12 @@ def function_projection(labels, track):
     projection = np.zeros((len(labels), len(axes)), np.float32)
     for i, name in enumerate(labels):
         base = name.removesuffix("__unknown")
-        axis = base if track == "major15" or base in axes else children.get(base)
+        if track == "major15" or base in axes:
+            axis = base
+        elif "__" in name and name.split("__", 1)[0] in axes:
+            axis = name.split("__", 1)[0]
+        else:
+            axis = children.get(base)
         if axis is None and "cancer" in base:
             axis = "anticancer"
         if axis is None:
