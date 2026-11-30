@@ -15,33 +15,55 @@ from pathlib import Path
 
 import numpy as np
 
-from mfp_nova.bio_taxonomy import BIO_AXES
-from mfp_nova.multimodal import function_projection
-
-PURE_LEAF_DIRECT_RENAME = {
+V1_TO_V2_LABEL_MAP = {
+    "analgesic": "neuropeptide__analgesic",
+    "anti_gram+": "antibacterial__anti_gram+",
+    "anti_gram_": "antibacterial__anti_gram_",
+    "antiangiogenesis": "anticancer__antiangiogenesis",
+    "antibacterial__unknown": "antibacterial__unknown",
+    "antibreastcancer": "anticancer__antibreastcancer",
+    "anticancer__unknown": "anticancer__unknown",
+    "anticervicalcancer": "anticancer__anticervicalcancer",
+    "anticoloncancer": "anticancer__anticoloncancer",
     "antifungal__unknown": "antifungal",
+    "antihcv": "antiviral__antihcv",
+    "antihiv": "antiviral__antihiv",
+    "antihsv": "antiviral__antihsv",
     "antihypertensive__unknown": "antihypertensive",
+    "antiinflammatory": "immunoactive__antiinflammatory",
+    "antilungcancer": "anticancer__antilungcancer",
+    "antimicrobial__unknown": "antimicrobial__unknown",
     "antioxidant__unknown": "antioxidant",
+    "antiparasitic__unknown": "antiparasitic__unknown",
+    "antiplasmodial": "antiparasitic__antiplasmodial",
+    "antiprostatecancer": "anticancer__antiprostatecancer",
+    "antisars": "antiviral__antisars",
+    "antiskincancer": "anticancer__antiskincancer",
+    "antitrypanosomic": "antiparasitic__antitrypanosomic",
+    "antiviral__unknown": "antiviral__unknown",
+    "blood_brain_barrier_penetrating": "drug_delivery__blood_brain_barrier_penetrating",
+    "cell_communication__unknown": "cell_communication__unknown",
+    "cell_penetrating": "drug_delivery__cell_penetrating",
+    "glucose_metabolism": "metabolic_regulatory__glucose_metabolism",
+    "growth_regeneration__unknown": "growth_regeneration__unknown",
+    "growth_regulatory": "growth_regeneration__growth_regulatory",
+    "immunoactive__unknown": "immunoactive__unknown",
+    "lipid_metabolism": "metabolic_regulatory__lipid_metabolism",
+    "metabolic_regulatory__unknown": "metabolic_regulatory__unknown",
+    "neuropeptide__unknown": "neuropeptide__unknown",
+    "opioid": "neuropeptide__opioid",
+    "quorum_sensing": "cell_communication__quorum_sensing",
     "thrombolytic__unknown": "thrombolytic",
+    "tumor_homing": "drug_delivery__tumor_homing",
 }
 
 
 def map_v1_to_v2_labels(v1_labels):
     """Deterministically rename v1 fine39 labels to v2 hierarchical names, preserving index order."""
-    proj = np.asarray(function_projection(v1_labels, "fine39"), dtype=bool)
-    v2_labels = []
-    for i, name in enumerate(v1_labels):
-        if name in PURE_LEAF_DIRECT_RENAME:
-            v2_labels.append(PURE_LEAF_DIRECT_RENAME[name])
-            continue
-        ax_idx = int(np.argmax(proj[i]))
-        parent = BIO_AXES[ax_idx]
-        if name.endswith("__unknown"):
-            v2_labels.append(f"{parent}__unknown")
-        elif name.startswith(f"{parent}__"):
-            v2_labels.append(name)
-        else:
-            v2_labels.append(f"{parent}__{name}")
+    missing = [name for name in v1_labels if name not in V1_TO_V2_LABEL_MAP]
+    if missing:
+        raise ValueError(f"Unexpected v1 fine39 label(s): {missing}")
+    v2_labels = [V1_TO_V2_LABEL_MAP[name] for name in v1_labels]
     if len(set(v2_labels)) != len(v1_labels):
         raise ValueError("Duplicate v2 label name generated")
     return v2_labels
