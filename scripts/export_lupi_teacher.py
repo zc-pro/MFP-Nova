@@ -72,8 +72,9 @@ def run_teacher_split(model, checkpoint, data_root, split, device, batch_size=64
     )
 
 
-def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", temperature=1.5, batch_size=64):
-    data = PeptideData(data_root, "fine39")
+def export_lupi_pack(teacher_specs, data_root, output_path, task="fine39", device="cuda:0",
+                     temperature=1.5, batch_size=64, calibration_split="train"):
+    data = PeptideData(data_root, task)
     tr_idx = data.indices("train")
     train_rows = data.rows[tr_idx].astype(np.int64)
     stats = label_statistics(data.y[tr_idx], data.clusters[tr_idx], data.labels)
@@ -88,14 +89,12 @@ def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", tem
     for role, ckpt_path, weight in teacher_specs:
         print(f"[Teacher:{role}] Loading {ckpt_path} (weight={weight})", flush=True)
         model, ckpt = load_model(ckpt_path, dev)
+        if ckpt.get("track") != task:
+            raise ValueError(f"Teacher {ckpt_path} track={ckpt.get('track')} != requested task={task}")
         model.eval()
 
-        # Fit global 3-param calibration scalars on Val so different teacher epochs share one probability scale.
-        _, z_val, y_val, _ = run_teacher_split(model, ckpt, data_root, "val", dev, batch_size=batch_size, collect_latent=False)
-        a, b0, b1 = fit_prior_aware_bce(z_val, y_val, log_pos_w)
-
         collect_lat = role in ("prost", "prot")
-        tr_rows, z_tr, _, lat_tr = run_teacher_split(
+        tr_rows, z_tr, y_tr, lat_tr = run_teacher_split(
             model, ckpt, data_root, "train", dev, batch_size=batch_size, collect_latent=collect_lat,
         )
         if not np.array_equal(tr_rows, train_rows):
@@ -103,8 +102,21 @@ def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", tem
             lookup = {int(r): k for k, r in enumerate(tr_rows)}
             order = np.array([lookup[int(r)] for r in train_rows], dtype=np.int64)
             z_tr = z_tr[order]
+            y_tr = y_tr[order]
             if lat_tr is not None:
                 lat_tr = lat_tr[order]
+
+        if calibration_split == "train":
+            a, b0, b1 = fit_prior_aware_bce(z_tr, y_tr, log_pos_w)
+        elif calibration_split == "val":
+            _, z_val, y_val, _ = run_teacher_split(
+                model, ckpt, data_root, "val", dev, batch_size=batch_size, collect_latent=False,
+            )
+            a, b0, b1 = fit_prior_aware_bce(z_val, y_val, log_pos_w)
+        elif calibration_split == "none":
+            a, b0, b1 = 1.0, 0.0, 0.0
+        else:
+            raise ValueError(f"Unsupported calibration_split '{calibration_split}'; expected train|val|none")
 
         z_cal_tr = a * z_tr + b0 - b1 * log_pos_w[None, :]
         p_soft = sigmoid(z_cal_tr / float(temperature))
@@ -118,9 +130,11 @@ def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", tem
 
         meta_teachers.append({
             "role": role, "checkpoint": str(ckpt_path), "weight": weight,
-            "best_epoch": ckpt.get("best_epoch"), "cal_alpha": a, "cal_beta0": b0, "cal_beta1": b1,
+            "best_epoch": ckpt.get("best_epoch"), "cal_split": calibration_split,
+            "cal_alpha": a, "cal_beta0": b0, "cal_beta1": b1,
         })
-        print(f"  cal=(a={a:.3f}, b0={b0:.3f}, b1={b1:.3f}) | mean_soft={p_soft.mean():.4f} | latent={'yes' if lat_tr is not None else 'no'}", flush=True)
+        print(f"  cal({calibration_split})=(a={a:.3f}, b0={b0:.3f}, b1={b1:.3f}) | "
+              f"mean_soft={p_soft.mean():.4f} | latent={'yes' if lat_tr is not None else 'no'}", flush=True)
 
     teacher_probs = (weighted_probs / max(total_weight, 1e-8)).astype(np.float16)
     payload = {
@@ -129,6 +143,8 @@ def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", tem
         "latent_prost": latent_prost if latent_prost is not None else np.zeros((0, 0), dtype=np.float16),
         "latent_prot": latent_prot if latent_prot is not None else np.zeros((0, 0), dtype=np.float16),
         "metadata_json": np.array(json.dumps({
+            "task": task,
+            "calibration_split": calibration_split,
             "temperature": float(temperature),
             "teachers": meta_teachers,
             "train_rows": int(len(train_rows)),
@@ -137,12 +153,14 @@ def export_lupi_pack(teacher_specs, data_root, output_path, device="cuda:0", tem
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, **payload)
-    print(f"[DONE] Saved LUPI teacher pack -> {out} (probs={teacher_probs.shape}, "
+    print(f"[DONE] Saved LUPI teacher pack -> {out} (task={task}, probs={teacher_probs.shape}, "
           f"prost={payload['latent_prost'].shape}, prot={payload['latent_prot'].shape})", flush=True)
     return out
 
 
-def discover_default_teachers():
+def discover_default_teachers(task="fine39"):
+    if task != "fine39":
+        return []
     specs = []
     for role, pat in [
         ("prost", "stage35_clean_s42_*/dp35_prost_pure_b0"),
@@ -161,19 +179,24 @@ def discover_default_teachers():
 def main():
     parser = argparse.ArgumentParser(description="Export Train-only LUPI teacher targets from Stage 3.5/4 checkpoints")
     parser.add_argument("--data-root", default="data/therapeutic_2025")
+    parser.add_argument("--task", default="fine39", choices=("fine39", "major15"))
     parser.add_argument("--teacher", action="append", default=[],
-                        help="Repeatable 'role=path[:weight]' (role in prost|prot|aux); omit to auto-discover Stage 3.5/4 best_macro_ap.pt")
+                        help="Repeatable 'role=path[:weight]' (role in prost|prot|aux); omit to auto-discover fine39 Stage 3.5/4 best_macro_ap.pt")
+    parser.add_argument("--calibration-split", default="train", choices=("train", "val", "none"),
+                        help="Where to fit teacher scale calibration; default 'train' avoids touching Validation")
     parser.add_argument("--temperature", type=float, default=1.5)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output", required=True, help="Output .npz path (e.g. runs/lupi_teacher_s42/teacher_train.npz)")
     args = parser.parse_args()
 
-    specs = [parse_teacher_spec(s) for s in args.teacher] if args.teacher else discover_default_teachers()
+    specs = [parse_teacher_spec(s) for s in args.teacher] if args.teacher else discover_default_teachers(args.task)
     if not specs:
-        raise FileNotFoundError("No teacher checkpoints found; pass --teacher role=path explicitly")
-    export_lupi_pack(specs, args.data_root, args.output, device=args.device,
-                     temperature=args.temperature, batch_size=args.batch_size)
+        raise FileNotFoundError(f"No teacher checkpoints found for task={args.task}; pass --teacher role=path explicitly")
+    export_lupi_pack(
+        specs, args.data_root, args.output, task=args.task, device=args.device,
+        temperature=args.temperature, batch_size=args.batch_size, calibration_split=args.calibration_split,
+    )
 
 
 if __name__ == "__main__":

@@ -437,6 +437,45 @@ def test_step_b3_dual_adapter_lora_isolation():
     assert base.weight.grad is None
 
 
+def test_fit_b0_decision_and_lupi_export_task_calibration(tmp_path):
+    import json
+    from fit_b0_decision import fit_decision_from_val
+    from export_lupi_teacher import discover_default_teachers
+
+    assert discover_default_teachers("major15") == []
+
+    v2_root = Path("data/therapeutic_2025_v2")
+    assert v2_root.exists()
+    rng = np.random.default_rng(7)
+    for task, expect_mutex in (("fine39", True), ("major15", False)):
+        ds = PeptideData(v2_root, task)
+        va = ds.indices("val")
+        y_va = ds.y[va].astype(np.float32)
+        probs = np.clip(0.15 + 0.65 * y_va + 0.05 * rng.standard_normal(y_va.shape), 1e-4, 1.0 - 1e-4)
+
+        ckpt_path = tmp_path / f"{task}_best.pt"
+        pred_path = tmp_path / f"{task}_best_validation.npz"
+        dec_path = tmp_path / f"{task}_decision.json"
+        torch.save({"config": {"data": {"root": str(v2_root), "track": task}}, "track": task, "threshold": 0.5}, ckpt_path)
+        np.savez(
+            pred_path,
+            row_id=ds.rows[va],
+            targets=ds.y[va],
+            probabilities=probs,
+            label_names=np.asarray(ds.labels),
+            split="val",
+            task=task,
+        )
+
+        out_path, decision, _, _ = fit_decision_from_val(ckpt_path, pred_path, output_path=dec_path)
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        assert loaded["granularity_mutex"] is expect_mutex
+        pred = apply_decision(probs, ds.labels, task, loaded)
+        assert pred.shape == y_va.shape and pred.dtype == bool
+        assert (pred.sum(axis=1) >= 1).all()
+
+
+
 
 
 

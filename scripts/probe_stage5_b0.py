@@ -69,13 +69,13 @@ def eval_5fold_b0(probs_list, y_val, clusters_val, log_pos_w, labels, mutex, pai
 
     oof_p = sigmoid(oof_cal_logits)
     pred_ej = expected_jaccard_decode(oof_p, top_m=top_m, mutex_matrix=None)
-    pred_mej = expected_jaccard_decode(oof_p, top_m=top_m, mutex_matrix=mutex)
+    pred_mej = expected_jaccard_decode(oof_p, top_m=top_m, mutex_matrix=mutex) if mutex is not None else pred_ej
 
     j_raw = sample_jaccard(y_val, oof_raw_blend >= 0.50)
     j_ej = sample_jaccard(y_val, pred_ej)
     j_mej = sample_jaccard(y_val, pred_mej)
     j_st = sample_jaccard(y_val, oof_pred_struct)
-    bio = partial_label_bio_eval(y_val, oof_pred_struct, labels)
+    bio = partial_label_bio_eval(y_val, oof_pred_struct, labels) if mutex is not None else {}
 
     return {
         "raw050_pct": round(float(j_raw), 4),
@@ -83,11 +83,11 @@ def eval_5fold_b0(probs_list, y_val, clusters_val, log_pos_w, labels, mutex, pai
         "fixed_mutex_ej_pct": round(float(j_mej), 4),
         "structured_ej_pct": round(float(j_st), 4),
         "delta_vs_ej_pp": round(float(j_st - j_ej), 4),
-        "bio_axis_pct": round(float(bio["bio_axis_jaccard_pct"]), 4),
-        "partial_label_pct": round(float(bio["partial_label_jaccard_pct"]), 4),
-        "gran_zero": int(bio["granularity_only_zero_rows"]),
-        "cross_zero": int(bio["cross_axis_zero_rows"]),
-        "illegal_mutex": int(bio["illegal_mutex_rows"]),
+        "bio_axis_pct": round(float(bio.get("bio_axis_jaccard_pct", 0.0)), 4),
+        "partial_label_pct": round(float(bio.get("partial_label_jaccard_pct", 0.0)), 4),
+        "gran_zero": int(bio.get("granularity_only_zero_rows", 0)),
+        "cross_zero": int(bio.get("cross_axis_zero_rows", 0)),
+        "illegal_mutex": int(bio.get("illegal_mutex_rows", 0)),
         "fold_pair_card": fold_params,
     }
 
@@ -114,6 +114,9 @@ def main():
     run_s35p = latest_run("stage35_prot_s42_*")
     run_s4b = latest_run("stage4_bio_s42_*")
     run_s4p = latest_run("stage4_phys_s42_*")
+    run_b1 = latest_run("stage5_b1_s42_*")
+    run_b2 = latest_run("stage5_b2_s42_*")
+    run_b3 = latest_run("stage5_b3_s42_*")
 
     candidates = {
         "dp2_2path_sym04@best": run_s2b / "dp2_2path_sym04/model/best_validation.npz" if run_s2b else None,
@@ -125,6 +128,11 @@ def main():
         "dp35_esm_bio@best_ap": run_s4b / "dp35_esm_bio/model/best_macro_ap_validation.npz" if run_s4b else None,
         "dp4_esm_bio_phys_cb@best_ap": run_s4p / "dp4_esm_bio_phys_cb/model/best_macro_ap_validation.npz" if run_s4p else None,
         "dp4_prost_bio@best_ap": run_s4p / "dp4_prost_bio/model/best_macro_ap_validation.npz" if run_s4p else None,
+        "dp5_b1_esm_stereo@best": run_b1 / "dp5_b1_esm_stereo_aa34/model/best_validation.npz" if run_b1 else None,
+        "dp5_b2_esm_lupi@best": run_b2 / "dp5_b2_esm_lupi/model/best_validation.npz" if run_b2 else None,
+        "dp5_b2_esm_lupi@best_ap": run_b2 / "dp5_b2_esm_lupi/model/best_macro_ap_validation.npz" if run_b2 else None,
+        "dp5_b3_esm_l29_lora@best": run_b3 / "dp5_b3_esm_l29_lora_lupi/model/best_validation.npz" if run_b3 else None,
+        "dp5_b3_esm_l29_lora@best_ap": run_b3 / "dp5_b3_esm_l29_lora_lupi/model/best_macro_ap_validation.npz" if run_b3 else None,
     }
 
     loaded = {}
@@ -136,7 +144,9 @@ def main():
     print(f"=== Stage 5 Step B0 Probe (top_m={args.top_m}) ===")
     print("--- Single Models ---")
     for name in ("dp2_2path_sym04@best", "dp35_esm_b0@best", "dp35_esm_b0@best_ap",
-                 "dp35_prost_pure_b0@best", "dp35_prost_pure_b0@best_ap", "dp35_prot_b0@best_ap"):
+                 "dp35_prost_pure_b0@best", "dp35_prost_pure_b0@best_ap", "dp35_prot_b0@best_ap",
+                 "dp5_b1_esm_stereo@best", "dp5_b2_esm_lupi@best", "dp5_b2_esm_lupi@best_ap",
+                 "dp5_b3_esm_l29_lora@best", "dp5_b3_esm_l29_lora@best_ap"):
         if name not in loaded:
             continue
         res = eval_5fold_b0([loaded[name]["probabilities"]], y_val, clusters_val, log_pos_w, labels, mutex, pair_mat, top_m=args.top_m)
@@ -172,6 +182,18 @@ def main():
              loaded["dp4_prost_bio@best_ap"]["probabilities"],
              path_c],
             [0.14, 0.14, 0.14, 0.14, 0.12, 0.12, 0.12, 0.08],
+        )
+
+    if all(k in loaded for k in ("dp5_b2_esm_lupi@best", "dp35_prost_pure_b0@best_ap", "dp35_prot_b0@best_ap",
+                                 "dp35_esm_bio@best_ap", "dp4_esm_bio_phys_cb@best_ap", "dp4_prost_bio@best_ap")):
+        blend_specs["Stage5B2+Prost+Prot+Stage4(per-model-cal)"] = (
+            [loaded["dp5_b2_esm_lupi@best"]["probabilities"],
+             loaded["dp35_prost_pure_b0@best_ap"]["path_b_probabilities"],
+             loaded["dp35_prot_b0@best_ap"]["path_b_probabilities"],
+             loaded["dp35_esm_bio@best_ap"]["probabilities"],
+             loaded["dp4_esm_bio_phys_cb@best_ap"]["probabilities"],
+             loaded["dp4_prost_bio@best_ap"]["probabilities"]],
+            [0.28, 0.15, 0.15, 0.14, 0.14, 0.14],
         )
 
     for ename, (plist, w) in blend_specs.items():
