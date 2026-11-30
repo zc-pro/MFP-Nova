@@ -577,7 +577,9 @@ class DualPathMFP(nn.Module):
                     shared["_shared_distances"] = torch.cdist(coords, coords)
         return shared
 
-    def forward(self, batch):
+    def forward(self, batch, loss_settings=None):
+        if loss_settings is not None:
+            return self.compute_loss(batch, loss_settings, return_output=True)
         if self.esm_tail is not None:
             shared_a = self._prepare_shared({**batch, "esm": self.esm_tail.forward_branch(batch, "a")})
             shared_b = self._prepare_shared({**batch, "esm": self.esm_tail.forward_branch(batch, "b")})

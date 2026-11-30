@@ -240,8 +240,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "train":
         multi_process = int(os.environ.get("WORLD_SIZE", "1")) > 1
-        if args.ddp and (args.model != UNIFIED_EVIDENCE or not multi_process):
-            parser.error("--ddp requires --model unified_evidence and torchrun --nproc-per-node with at least two processes")
+        if args.ddp and (args.model not in (UNIFIED_EVIDENCE, DUALPATH_MFP) or not multi_process):
+            parser.error("--ddp requires --model unified_evidence|dualpath_mfp and torchrun --nproc-per-node with at least two processes")
         if multi_process and not args.ddp:
             parser.error("Multi-process training requires --ddp")
     if args.command == "train" and args.setreread_interval and args.model != "setreread":
