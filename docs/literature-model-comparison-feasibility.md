@@ -97,7 +97,15 @@ find "$PAPER_OUT" -name comparison.json -print
   --output "$PAPER_OUT" --data-root "$PAPER_DATA"
 ```
 
-输出集中在本批 `runs/<实验名>_<时间戳>/`：每个模型/任务有独立 `task.json`、训练子目录、最佳权重、`comparison.json` 和 Val/Test 概率。汇总脚本读取保存的预测，核对当前队列的 row_id、标签顺序和目标后计算完整指标，不重新训练或拟合阈值；`summary.json` 保存原始比例，`metrics.csv` 的 `_pct` 列为百分数，包含 traditional5、Macro/Micro AP/F1、Tail-AP 和多功能检测 F1。`results.zip` 包含指标、配置、日志和预测，不含权重或 PLM 特征缓存。完成计数应为 **10 项训练、20 条 Val/Test 汇总记录**。
+输出集中在本批 `runs/<实验名>_<时间戳>/`：每个模型/任务有独立 `task.json`、训练子目录、最佳权重、`comparison.json` 和 Val/Test 概率。汇总脚本读取保存的预测，核对当前队列的 row_id、标签顺序和目标后计算完整指标；不重新训练、推理或在 Test 上拟合阈值。
+
+汇总会为**同一最佳权重**分别输出 `val_global` 和 `fixed_0.50` 两种决策。当前 traditional5 批次复用训练时保存的 Val 全局阈值；若以后汇总固定阈值选模批次，其补充 global 阈值只从该权重保存的 Val 概率拟合。`selection_suite` 记录权重的原选模协议，`decision_rule` 记录当前评价的决策，不能将 traditional5 最佳权重的固定 0.50 补充结果写成“jaccard@0.5 选模结果”。后者需要下一批从头复训时，每轮按固定 0.50 的 Val Jaccard、样本 Prec、Cov、Micro-Recall、较早 epoch 排序；现有五个 paper 训练入口仍是 traditional5，不能仅修改命令名称切换。
+
+`summary.json` 保存原始比例，`metrics.csv` 的 `_pct` 列为百分数，同时列出 Sample Jaccard、Macro-AP、Micro-F1、MFP-F1、传统五指标、Micro-AP、Macro-F1 和 Tail-AP。MFP-F1 使用项目的独立功能轴，先合并子类，再抑制已有具体抗微生物功能时的泛抗微生物重复计数，最后判断是否至少两轴；后续与 DualPathMFP 比较必须沿用这个定义。
+
+`results.zip` 包含指标、配置、日志和已完成任务的预测，不含权重或 PLM 特征缓存。包内两份 NPZ 均含 `row_id`、兼容别名 `row_ids`、`targets`、`probabilities`、`label_names`；原始概率和原运行文件保持不变。后续 Expected Jaccard／Structured-EJ 应读取 `probabilities`，不要复用原 NPZ 的 `predicted`。任何校准、先验、解码参数或策略选择只用 Train／Val，固定后应用到独立 Test。Structured-EJ 的输入是否还需要联合分布或额外结构参数，须按 DualPathMFP 的实际解码接口对齐，不能从边际概率文件直接假定接口兼容。
+
+全部完成时为 **10 项训练、40 条指标记录**（两评价集 × 两种决策），其中 20 条是 Test。9 项完成时可先用 `--no-archive` 得到 36 条记录。第一批不需要为补齐这些报表重训；下一批 `jaccard@0.5` 另建时间戳运行目录，重新初始化可训练权重。统一解码得到的是同一决策规则下的整模型对照；各论文的输入、监督损失与训练预算不同，不能把所有分数差距都单独归因于表征。
 
 ## major15 和 fine39 的同类研究对照（旧版数据）
 
