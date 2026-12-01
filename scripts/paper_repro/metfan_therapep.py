@@ -18,7 +18,7 @@ KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT / "src"))
 
 from mfp_nova.metrics import evaluate_metrics
-from mfp_nova.paper_benchmark import CLUSTERED, ROOTS, TRACKS, positive_scope, read_data, traditional5_report
+from mfp_nova.paper_benchmark import VALIDATED_TASKS, ROOTS, TRACKS, positive_scope, read_data, traditional5_report
 
 
 def prepare(task, root, output):
@@ -27,18 +27,23 @@ def prepare(task, root, output):
     info = {"task": task, "data_root": str(root), "labels": data["labels"], "splits": {}}
     for split in ("train", "val", "test"):
         selected = np.flatnonzero(data["splits"] == split)
-        kept = [i for i in selected if len(data["sequences"][i]) <= 50]
+        literature = task == "mtp15"
+        # Preserve the common Test cohort: this benchmark includes long peptides.
+        # Use the paper's fixed-50 input convention instead of dropping rows.
+        kept = list(selected) if literature else [i for i in selected if len(data["sequences"][i]) <= 50]
         folder = output / "data" / split
         folder.mkdir(parents=True)
         with (folder / f"{split}.txt").open("w", encoding="utf-8") as stream:
             for i in kept:
                 bits = "".join(map(str, data["y"][i].tolist()))
-                stream.write(f">{bits}\n{data['sequences'][i]}\n")
+                sequence = data["sequences"][i][:50] if literature else data["sequences"][i]
+                stream.write(f">{bits}\n{sequence}\n")
         with (folder / "rows.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(["row_id", "ID"])
             writer.writerows((int(data["rows"][i]), data["ids"][i]) for i in kept)
-        info["splits"][split] = {"source_rows": len(selected), "retained_rows": len(kept)}
+        info["splits"][split] = {"source_rows": len(selected), "retained_rows": len(kept),
+                                "truncated_rows": sum(len(data["sequences"][i]) > 50 for i in kept) if literature else 0}
     (output / "task.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
 
@@ -65,7 +70,7 @@ def extract(repo, output, esm2, prott5, batch_size):
 
 def train(repo, output, seed, epochs=None, metric_suite="traditional5", feature_source=None):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
-    clustered = info["task"] in CLUSTERED
+    clustered = info["task"] in VALIDATED_TASKS
     check = ["git", "apply", "--ignore-space-change", "--reverse", "--check"]
     latest = str(KIT / "metfan_traditional5.patch")
     extension = str(KIT / "metfan_jaccard.patch")
@@ -203,7 +208,7 @@ def diagnose(output, seed):
                 "all_positive_labels": [labels[c] for c in np.flatnonzero(predicted.all(0))],
                 "mean_predicted_labels": float(predicted.sum(1).mean()),
             }
-            if split == "test" and report["task"] not in CLUSTERED:
+            if split == "test" and report["task"] not in VALIDATED_TASKS:
                 positive = y[:, :48].any(1)
                 entry["positive_function48"] = evaluate_metrics(
                     y[positive, :48], p[positive, :48], predicted=predicted[positive, :48])

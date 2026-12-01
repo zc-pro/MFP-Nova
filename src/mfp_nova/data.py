@@ -7,7 +7,8 @@ import torch
 from torch.utils.data import Dataset
 from .therapep import TRACKS as THERAPEP_TRACKS
 
-TRACKS = ("major15", "fine39", "rich48", *THERAPEP_TRACKS)
+LITERATURE_TRACKS = ("mtp15", "mftp21", "mfbp5")
+TRACKS = ("major15", "fine39", "rich48", *THERAPEP_TRACKS, *LITERATURE_TRACKS)
 
 
 class PeptideData:

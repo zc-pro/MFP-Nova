@@ -11,6 +11,7 @@ dependencies = ["numpy>=1.26,<3", "torch>=2.4.1,<3", "transformers>=4.44,<5", "s
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+benchmarks = ["iterative-stratification>=0.1.9,<0.2"]
 
 [project.scripts]
 mfp-nova = "mfp_nova.cli:main"

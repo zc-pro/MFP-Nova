@@ -17,7 +17,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "src"))
 
 from mfp_nova.metrics import evaluate_metrics
-from mfp_nova.paper_benchmark import (CLUSTERED, ROOTS, TRACKS, BestTraditional5, positive_scope, read_data,
+from mfp_nova.paper_benchmark import (VALIDATED_TASKS, ROOTS, TRACKS, BestTraditional5, positive_scope, read_data,
                                       traditional5_report)
 
 
@@ -47,7 +47,7 @@ def prepare(task, root, output, seed):
     augmented, labels = augment_peptide_dataset_with_reversals_and_back_translation(
         seqs, targets, N=3, function_count=functions
     )
-    if task in CLUSTERED:
+    if task in VALIDATED_TASKS:
         held_out = set(data["sequences"][data["splits"] != "train"])
         keep = [i for i, seq in enumerate(augmented) if seq not in held_out]
         removed = len(augmented) - len(keep)
@@ -57,7 +57,7 @@ def prepare(task, root, output, seed):
             "augmentation_seed": seed, "augmentation_N": 3, "augmented_train_rows": len(augmented),
             "single_function_train_rows": int((targets[:, :functions].sum(1) == 1).sum()),
             "splits": {}}
-    if task in CLUSTERED:
+    if task in VALIDATED_TASKS:
         info["augmented_matches_held_out_removed"] = removed
     for split in ("train", "val", "test"):
         selected = np.flatnonzero(data["splits"] == split)
@@ -94,7 +94,7 @@ def train(output, seed, epochs, batch_size, metric_suite="traditional5"):
     from train import CosineScheduler, DataTrain, optimize_thresholds_with_freq
 
     data = read_data(Path(info["data_root"]), info["task"])
-    clustered = info["task"] in CLUSTERED
+    clustered = info["task"] in VALIDATED_TASKS
     result = output / "training" / f"seed{seed}_epochs{epochs}"
     result.mkdir(parents=True, exist_ok=False)
     random.seed(seed)

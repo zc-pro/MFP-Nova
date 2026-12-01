@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .data import PeptideData
+from .data import PeptideData, LITERATURE_TRACKS
 from .metric_protocol import format_primary, primary_metrics, protocol_description, selection
 from .metrics import evaluate_metrics
 from .multimodal import function_projection
@@ -12,13 +12,15 @@ from .therapep import ROOTS as THERAPEP_ROOTS, read_data as read_therapep
 
 
 CLUSTERED = ("major15", "fine39")
-ROOTS = {**THERAPEP_ROOTS, **dict.fromkeys(CLUSTERED, "data/therapeutic_2025")}
+VALIDATED_TASKS = (*CLUSTERED, *LITERATURE_TRACKS)
+ROOTS = {**THERAPEP_ROOTS, **dict.fromkeys(CLUSTERED, "data/therapeutic_2025"),
+         **{task: f"data/literature_inputs/{task}" for task in LITERATURE_TRACKS}}
 TRACKS = tuple(ROOTS)
 SPLITS = ("train", "val", "test")
 
 
 def read_data(root, task):
-    if task not in CLUSTERED:
+    if task not in VALIDATED_TASKS:
         return read_therapep(root, task)
     data = PeptideData(root, task)
     indices = [data.indices(split) for split in SPLITS]
@@ -90,7 +92,7 @@ def traditional5_report(targets, probabilities, threshold, epoch, task, labels, 
 
 
 def positive_scope(task, targets, probabilities, predicted):
-    if task in CLUSTERED:
+    if task in VALIDATED_TASKS:
         return {}
     positive = targets[:, :48].any(1)
     return {"positive_test_rows": int(positive.sum()),

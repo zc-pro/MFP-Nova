@@ -17,7 +17,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "src"))
 
 from mfp_nova.metrics import evaluate_metrics
-from mfp_nova.paper_benchmark import (CLUSTERED, ROOTS, TRACKS, BestTraditional5, positive_scope, read_data,
+from mfp_nova.paper_benchmark import (VALIDATED_TASKS, ROOTS, TRACKS, BestTraditional5, positive_scope, read_data,
                                       traditional5_report)
 
 
@@ -31,7 +31,7 @@ def prepare(task, root, output):
             writer = csv.writer(stream)
             writer.writerow(["row_id", "ID"])
             writer.writerows((int(data["rows"][i]), data["ids"][i]) for i in indices)
-        if task in CLUSTERED:
+        if task in VALIDATED_TASKS:
             with (output / f"{split}.csv").open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.writer(stream)
                 writer.writerow(["Sequence", "Label encoding"])
@@ -46,7 +46,7 @@ def train(repo, output, seed, epochs, batch_size, metric_suite="traditional5"):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
     root = Path(info["data_root"])
     data = read_data(root, info["task"])
-    clustered = info["task"] in CLUSTERED
+    clustered = info["task"] in VALIDATED_TASKS
     # The author's Task module imports utils/models from the repository root.
     sys.path.insert(0, str(repo))
     sys.path.insert(0, str(repo / "Task"))

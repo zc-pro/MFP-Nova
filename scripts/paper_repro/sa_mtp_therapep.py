@@ -21,7 +21,7 @@ KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT / "src"))
 from mfp_nova.metrics import evaluate_metrics
 from mfp_nova.metric_protocol import format_primary
-from mfp_nova.paper_benchmark import CLUSTERED, traditional5_report, clustered_selection
+from mfp_nova.paper_benchmark import VALIDATED_TASKS, traditional5_report, clustered_selection
 
 
 def fasta(path):
@@ -325,7 +325,7 @@ def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, 
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     info = load_info(output)
-    clustered = info["task"] in CLUSTERED
+    clustered = info["task"] in VALIDATED_TASKS
     if feature_source is not None and queries(info) != queries(load_info(feature_source)):
         raise ValueError("Shared SA-MTP features require identical query IDs, sequences and order")
     result = output / "training" / (run_name or f"seed{seed}_epochs{epochs}_limit{limit}")

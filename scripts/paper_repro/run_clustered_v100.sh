@@ -57,6 +57,7 @@ launch_lane() {
             python="$PAPER_MODERN"
             if [[ "$model" == iMFP-LG ]]; then python="$PAPER_IMFP"; fi
             extra=()
+            if [[ -n "${PAPER_EPOCHS:-}" ]]; then extra+=(--epochs "$PAPER_EPOCHS"); fi
             if [[ "$model" == SA-MTP-single && -n "${PAPER_SA_FEATURE_SOURCE:-}" ]]; then
                 extra+=(--sa-feature-source "$PAPER_SA_FEATURE_SOURCE")
             fi

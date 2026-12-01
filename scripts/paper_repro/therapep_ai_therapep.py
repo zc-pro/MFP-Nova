@@ -20,7 +20,7 @@ sys.path.insert(0, str(PROJECT / "src"))
 from mfp_nova.metric_protocol import format_primary, protocol_description
 from mfp_nova.metrics import evaluate_metrics
 from mfp_nova.multimodal import function_projection
-from mfp_nova.paper_benchmark import CLUSTERED, read_data, clustered_selection
+from mfp_nova.paper_benchmark import VALIDATED_TASKS, read_data, clustered_selection
 
 
 def author_modules(repo):
@@ -164,7 +164,7 @@ def train(repo, output, seed, epochs, batch_size, device_name, limit=0, metric_s
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "train"))
-    parser.add_argument("--task", choices=CLUSTERED, default="fine39")
+    parser.add_argument("--task", choices=VALIDATED_TASKS, default="fine39")
     parser.add_argument("--data-root", type=Path, default=PROJECT / "data/therapeutic_2025_v2")
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

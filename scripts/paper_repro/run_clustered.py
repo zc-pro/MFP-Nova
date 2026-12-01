@@ -12,11 +12,20 @@ KIT = Path(__file__).resolve().parent
 PROJECT = KIT.parents[1]
 MODELS = {"METFAN": "metfan", "iMFP-LG": "imfp", "AMCL": "amcl", "SA-MTP-single": "sa_mtp",
           "TheraPep-AI": "therapep_ai"}
-TASKS = ("major15", "fine39")
+TASKS = ("major15", "fine39", "mtp15")
 
 
 def run(script, *args):
     subprocess.run([sys.executable, "-u", str(KIT / script), *map(str, args)], check=True)
+
+
+def mark_smoke(output, data):
+    manifest = data / "manifest.json"
+    if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")).get("smoke_test"):
+        for path in output.glob("*/training/**/comparison.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            report.update(smoke_test=True, performance_scope="short pipeline check; not model performance")
+            path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
 
 
 def main():
@@ -26,7 +35,7 @@ def main():
     parser.add_argument("--data-root", type=Path, default=PROJECT / "data/therapeutic_2025")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
+    parser.add_argument("--tasks", nargs="+", choices=TASKS, default=["major15", "fine39"])
     parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     parser.add_argument("--epochs", type=int, help="Override the author's maximum training schedule")
     parser.add_argument("--ss2-source", type=Path, help="SA-MTP-single SS2 files from the major15 query export")
@@ -73,7 +82,10 @@ def main():
         for task in args.tasks:
             source = feature_source or shared
             feature_args = [] if output / task == source else ["--feature-source", source]
+            if args.epochs is not None and args.epochs <= 2:
+                feature_args += ["--warmup-epochs", 1]
             run(script, "train", "--repo", repo, "--output", output / task, *train_args, *feature_args)
+        mark_smoke(output, data)
         return
 
     repo = root / ("tq-therapep-ai" if args.model == "TheraPep-AI" else args.model)
@@ -91,6 +103,7 @@ def main():
                 "--esm2", root / "pretrained/esm2_t33_650M_UR50D",
                 "--prott5", root / "pretrained/prot_t5_xl_half_uniref50-enc")
         run(script, "train", "--repo", repo, "--output", run_dir, *train_args)
+    mark_smoke(output, data)
 
 
 if __name__ == "__main__":

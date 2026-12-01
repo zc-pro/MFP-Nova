@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import PeptideData, CachedPeptides
+from .data import PeptideData, CachedPeptides, LITERATURE_TRACKS
 from .therapep import TRACKS as THERAPEP_TRACKS
 
 
@@ -106,7 +106,7 @@ def gram_positive_multipliers(data, mode):
 
 def function_projection(labels, track):
     """Independent-function groups. Antimicrobial is generic evidence, not another function."""
-    if track in (*THERAPEP_TRACKS, "rich48"):
+    if track in (*THERAPEP_TRACKS, *LITERATURE_TRACKS, "rich48"):
         # Published aliases and the global therapeutic flag do not define 15
         # independent functions; do not fabricate the major15 MFP projection.
         return None
@@ -385,7 +385,7 @@ class MultimodalData:
 
 
 def backbone_inputs(sequence):
-    return {"aa": torch.tensor(["ACDEFGHIKLMNPQRSTVWY".index(c.upper())+1 for c in sequence]),
+    return {"aa": torch.tensor([0 if c.upper() == "X" else "ACDEFGHIKLMNPQRSTVWY".index(c.upper())+1 for c in sequence]),
             "mask": torch.ones(len(sequence), dtype=torch.bool)}
 
 
