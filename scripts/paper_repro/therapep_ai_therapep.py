@@ -20,7 +20,7 @@ sys.path.insert(0, str(PROJECT / "src"))
 from mfp_nova.metric_protocol import format_primary, protocol_description
 from mfp_nova.metrics import evaluate_metrics
 from mfp_nova.multimodal import function_projection
-from mfp_nova.paper_benchmark import CLUSTERED, read_data, traditional5_selection
+from mfp_nova.paper_benchmark import CLUSTERED, read_data, clustered_selection
 
 
 def author_modules(repo):
@@ -52,7 +52,7 @@ def predict(model, loader, device):
     return np.concatenate(scores)
 
 
-def train(repo, output, seed, epochs, batch_size, device_name, limit=0):
+def train(repo, output, seed, epochs, batch_size, device_name, limit=0, metric_suite="traditional5"):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
     data = read_data(Path(info["data_root"]), info["task"])
     native_data, native_model = author_modules(repo)
@@ -89,11 +89,12 @@ def train(repo, output, seed, epochs, batch_size, device_name, limit=0):
     settings = {**info, "seed": seed, "epochs": epochs, "batch_size": batch_size,
                 "ensemble_members": 5, "model_hparams": hparams,
                 "optimizer": "AdamW lr=1e-3 weight_decay=1e-5",
+                "scheduler": "ReduceLROnPlateau on primary Val metric; factor=0.5 patience=5",
                 "loss": "mean of five independent BCEWithLogitsLoss; sqrt pos_weight capped at 2",
                 "pos_weight": pos_weight.tolist(), "max_length": 80, "precision": "fp32",
                 "train_position": "random circular shift; Val/Test left-aligned",
                 "ensemble_prediction": "mean of member sigmoid probabilities",
-                "patience": 10, "metric_protocol": protocol_description("traditional5", "global"),
+                "patience": 10, "metric_protocol": protocol_description(metric_suite, "global"),
                 "cohort_limit_per_split": limit, "smoke_test": bool(limit),
                 "upstream_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
                 "project_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip(),
@@ -118,7 +119,7 @@ def train(repo, output, seed, epochs, batch_size, device_name, limit=0):
             optimizer.step()
             total_loss += loss.item() * len(x)
         val_p = predict(model, loaders["val"], device)
-        key, threshold, metrics = traditional5_selection(val_y, val_p)
+        key, threshold, metrics = clustered_selection(val_y, val_p, metric_suite)
         improved = best_key is None or key > best_key
         if improved:
             best_key, stale = key, 0
@@ -132,7 +133,7 @@ def train(repo, output, seed, epochs, batch_size, device_name, limit=0):
         with (result / "history.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record) + "\n")
         print(f"Epoch {epoch}/{epochs} train_loss={record['train_loss']:.6f} "
-              f"Val threshold={threshold:.2f} {format_primary('traditional5', metrics)} "
+              f"Val suite={metric_suite} threshold={threshold:.2f} {format_primary('traditional5', metrics)} "
               f"best={best_epoch} patience={stale}/10", flush=True)
         scheduler.step(key[0])
         if stale >= 10:
@@ -147,7 +148,7 @@ def train(repo, output, seed, epochs, batch_size, device_name, limit=0):
         y = data["y"][selected]
         np.savez_compressed(result / f"{split}_predictions.npz", targets=y, probabilities=p,
                             predicted=p >= best_threshold, thresholds=best_threshold,
-                            row_ids=data["rows"][selected], ids=data["ids"][selected],
+                            row_id=data["rows"][selected], row_ids=data["rows"][selected], ids=data["ids"][selected],
                             label_names=np.array(info["labels"]))
         reports[split] = evaluate_metrics(y, p, best_threshold, support, projection)
     summary = {**settings, "best_epoch": best_epoch, "epochs_completed": epoch,
@@ -171,6 +172,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     parser.add_argument("--limit-per-split", type=int, default=0,
                         help="Short training check only; 0 uses the full cohort")
     args = parser.parse_args()
@@ -178,7 +180,7 @@ def main():
         prepare(args.task, args.data_root.resolve(), args.output.resolve())
     else:
         train(args.repo.resolve(), args.output.resolve(), args.seed, args.epochs,
-              args.batch_size, args.device, args.limit_per_split)
+              args.batch_size, args.device, args.limit_per_split, args.metric_suite)
 
 
 if __name__ == "__main__":

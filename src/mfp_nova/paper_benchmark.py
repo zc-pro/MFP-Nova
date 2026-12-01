@@ -33,16 +33,39 @@ def traditional5_selection(targets, probabilities):
     return selection(targets, probabilities, None, "traditional5", "global")
 
 
+def clustered_selection(targets, probabilities, metric_suite="traditional5"):
+    if metric_suite == "traditional5":
+        return traditional5_selection(targets, probabilities)
+    if metric_suite != "jaccard":
+        raise ValueError(f"Unknown paper selection protocol: {metric_suite}")
+    actual, predicted = targets.astype(bool), probabilities >= .5
+    intersection = (actual & predicted).sum(1)
+    ratio = lambda a, b: np.divide(a, b, out=np.zeros_like(a, dtype=float), where=b != 0)
+    metrics = {
+        "accuracy": float(ratio(intersection, (actual | predicted).sum(1)).mean()),
+        "precision": float(ratio(intersection, predicted.sum(1)).mean()),
+        "coverage": float(ratio(intersection, actual.sum(1)).mean()),
+        "absolute_true": float((actual == predicted).all(1).mean()),
+        "absolute_false": float((actual != predicted).mean()),
+    }
+    report = {"sample_jaccard": metrics["accuracy"], "sample_precision": metrics["precision"],
+              "sample_recall": metrics["coverage"],
+              "micro_recall": float(intersection.sum() / actual.sum()) if actual.any() else 0.0}
+    key, threshold, _ = selection(targets, probabilities, report, "jaccard", "global")
+    return key, threshold, metrics
+
+
 class BestTraditional5:
-    def __init__(self, path):
+    def __init__(self, path, metric_suite="traditional5"):
         self.path = Path(path)
+        self.metric_suite = metric_suite
         self.key = None
         self.epoch = None
         self.threshold = None
 
     def update(self, epoch, model, targets, probabilities):
-        key, threshold, metrics = traditional5_selection(targets, probabilities)
-        print(f"Val epoch={epoch} threshold={threshold:.2f} "
+        key, threshold, metrics = clustered_selection(targets, probabilities, self.metric_suite)
+        print(f"Val epoch={epoch} suite={self.metric_suite} threshold={threshold:.2f} "
               f"{format_primary('traditional5', metrics)}", flush=True)
         if self.key is not None and key <= self.key:
             return False
@@ -54,14 +77,15 @@ class BestTraditional5:
         model.load_state_dict(torch.load(self.path, map_location="cpu"))
 
 
-def traditional5_report(targets, probabilities, threshold, epoch, task, labels, train_support):
+def traditional5_report(targets, probabilities, threshold, epoch, task, labels, train_support,
+                        metric_suite="traditional5"):
     metrics = evaluate_metrics(targets, probabilities, threshold=threshold, train_support=train_support,
                                function_projection=function_projection(labels, task))
     primary = primary_metrics(metrics, "traditional5")
     print(f"Test epoch={epoch} threshold={threshold:.2f} "
           f"{format_primary('traditional5', primary)}", flush=True)
     return {"best_epoch": epoch, "threshold": float(threshold),
-            "metric_protocol": protocol_description("traditional5", "global"),
+            "metric_protocol": protocol_description(metric_suite, "global"),
             "traditional5": primary, "full_test": metrics}
 
 

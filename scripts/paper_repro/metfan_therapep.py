@@ -63,26 +63,41 @@ def extract(repo, output, esm2, prott5, batch_size):
     path.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def train(repo, output, seed, epochs=None):
+def train(repo, output, seed, epochs=None, metric_suite="traditional5", feature_source=None):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
     clustered = info["task"] in CLUSTERED
     check = ["git", "apply", "--ignore-space-change", "--reverse", "--check"]
     latest = str(KIT / "metfan_traditional5.patch")
+    extension = str(KIT / "metfan_jaccard.patch")
+    extended = subprocess.run([*check, extension], cwd=repo, capture_output=True).returncode == 0
     if clustered:
-        subprocess.run([*check, latest], cwd=repo, check=True)
-    elif subprocess.run([*check, latest], cwd=repo, capture_output=True).returncode:
+        subprocess.run([*check, extension if metric_suite == "jaccard" or extended else latest], cwd=repo, check=True)
+    elif not extended and subprocess.run([*check, latest], cwd=repo, capture_output=True).returncode:
         subprocess.run([*check, str(KIT / "metfan_therapep.patch")], cwd=repo, check=True)
     training = output / "training" / f"seed{seed}"
     training.mkdir(parents=True, exist_ok=False)
+    features = output / "features"
+    if feature_source is not None:
+        # Reusing frozen features requires the same query and row ordering.
+        for split in ("train", "val", "test"):
+            for filename in (f"{split}.txt", "rows.csv"):
+                relative = Path("data") / split / filename
+                if (output / relative).read_text(encoding="utf-8") != (feature_source / relative).read_text(encoding="utf-8"):
+                    raise ValueError(f"METFAN feature inputs or row order differ: {relative}")
+        features = feature_source / "features"
+        source_info = json.loads((feature_source / "task.json").read_text(encoding="utf-8"))
+        info.update(features=source_info.get("features"), feature_source=str(feature_source))
+        (output / "task.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+        print(f"Reusing frozen METFAN features: {features}", flush=True)
     entry = "from main import main; from config import get_args; args = get_args(); "
     env = os.environ.copy()
     if clustered:
         env["PYTHONPATH"] = str(PROJECT / "src") + os.pathsep + env.get("PYTHONPATH", "")
-        entry += f"args.metric_suite = 'traditional5'; args.paper_epochs = {epochs or 999}; "
+        entry += f"args.metric_suite = {metric_suite!r}; args.paper_epochs = {epochs or 999}; "
     entry += "main(args)"
     subprocess.run(
         [sys.executable, "-c", entry,
-         "--data_dir", str(output / "data"), "--features_dir", str(output / "features"),
+         "--data_dir", str(output / "data"), "--features_dir", str(features),
          "--result_dir", str(training), "--num_classes", str(len(info["labels"])),
          "--seed", str(seed), "--features", "textcnn", "esm2_mean", "prot_t5_mean",
          "--optimize_features"],
@@ -104,7 +119,8 @@ def train(repo, output, seed, epochs=None):
         if clustered:
             arrays["predicted"] = arrays["probabilities"] >= float(arrays["thresholds"][0])
         np.savez_compressed(
-            path, **arrays, row_ids=np.array([int(row["row_id"]) for row in rows]),
+            path, **arrays, row_id=np.array([int(row["row_id"]) for row in rows]),
+            row_ids=np.array([int(row["row_id"]) for row in rows]),
             ids=np.array([row["ID"] for row in rows]), label_names=np.array(info["labels"]),
         )
     with np.load(result / "test_predictions.npz") as archive:
@@ -114,7 +130,7 @@ def train(repo, output, seed, epochs=None):
     best_epoch = max(enumerate(history["val_metrics"], start=1), key=lambda item: item[1][key])[0]
     summary = {
         "model": "METFAN", "task": info["task"], "seed": seed, "best_epoch": best_epoch,
-        "label_names": info["labels"], "features": info.get("features"),
+        "label_names": info["labels"], "features": info.get("features"), "feature_source": info.get("feature_source"),
         "environment": {"python": platform.python_version(), "torch": torch.__version__,
                         "cuda": torch.version.cuda, "transformers": version("transformers"),
                         "numpy": np.__version__, "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES")},
@@ -126,7 +142,7 @@ def train(repo, output, seed, epochs=None):
     }
     if clustered:
         summary.update(traditional5_report(y, p, float(threshold[0]), best_epoch, info["task"], info["labels"],
-                                           data["y"][data["splits"] == "train"].sum(0)))
+                                           data["y"][data["splits"] == "train"].sum(0), metric_suite))
     else:
         summary.update(full_test=evaluate_metrics(y, p, threshold=threshold),
                        **positive_scope(info["task"], y, p, p >= threshold))
@@ -216,6 +232,8 @@ def main():
     parser.add_argument("--feature-batch-size", type=int, default=8)
     parser.add_argument("--esm2", default=os.environ.get("METFAN_ESM2"))
     parser.add_argument("--prott5", default=os.environ.get("METFAN_PROTT5"))
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
+    parser.add_argument("--feature-source", type=Path, help="Existing task output with identical prepared input rows")
     args = parser.parse_args()
     if args.epochs is not None and args.epochs < 1:
         parser.error("--epochs must be positive")
@@ -228,7 +246,8 @@ def main():
     elif args.action == "diagnose":
         diagnose(output, args.seed)
     else:
-        train(repo, output, args.seed, args.epochs)
+        train(repo, output, args.seed, args.epochs, args.metric_suite,
+              args.feature_source.resolve() if args.feature_source else None)
 
 
 if __name__ == "__main__":

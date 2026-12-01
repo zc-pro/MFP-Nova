@@ -61,6 +61,7 @@ PY
                 python main.py -act t e -seed 50 -task original_mtp15 -pth "$run/sa_mtp.pth" -result_folder "$run"
                 ;;
             METFAN)
+                git apply --ignore-space-change --reverse --check "$kit/metfan_jaccard.patch" 2>/dev/null ||
                 git apply --ignore-space-change --reverse --check "$kit/metfan_traditional5.patch" 2>/dev/null ||
                     git apply --ignore-space-change --reverse --check "$kit/metfan_therapep.patch" 2>/dev/null ||
                     git apply --ignore-space-change --reverse --check "$kit/metfan_val_thresholds.patch"

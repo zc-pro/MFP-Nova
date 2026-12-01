@@ -85,7 +85,7 @@ def export_predictions(model, loader, device, threshold):
             np.concatenate(decisions) if t is not None else None)
 
 
-def train(output, seed, epochs, batch_size):
+def train(output, seed, epochs, batch_size, metric_suite="traditional5"):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
     os.environ["AMCL_TRAIN_PATH"] = str(output / "augmented_train.txt")
     from DataLoad import getSequenceData, PadEncode
@@ -127,7 +127,7 @@ def train(output, seed, epochs, batch_size):
     print(f"Task={info['task']}, outputs={len(info['labels'])}, augmented Train={count}, "
           f"seed={seed}, epochs={epochs}, device={device}", flush=True)
     if clustered:
-        best = BestTraditional5(result / "model.pth")
+        best = BestTraditional5(result / "model.pth", metric_suite)
 
         def on_epoch(epoch):
             y, p, _, _ = export_predictions(model, loaders["val"], device, None)
@@ -150,7 +150,7 @@ def train(output, seed, epochs, batch_size):
             raise ValueError(f"Prediction labels differ from original {split} order")
         np.savez_compressed(result / f"{split}_predictions.npz", targets=y, probabilities=p,
                             logits=logits, predicted=predicted, thresholds=threshold,
-                            row_ids=data["rows"][selected], ids=data["ids"][selected],
+                            row_id=data["rows"][selected], row_ids=data["rows"][selected], ids=data["ids"][selected],
                             label_names=np.array(info["labels"]))
     summary = {
         "model": "AMCL", "task": info["task"], "seed": seed, "epochs": epochs,
@@ -170,9 +170,10 @@ def train(output, seed, epochs, batch_size):
     }
     if clustered:
         summary.update(traditional5_report(y, p, best.threshold, best.epoch, info["task"], info["labels"],
-                                           data["y"][data["splits"] == "train"].sum(0)),
-                       selected_epoch=best.epoch, selection="validation_traditional5",
-                       decision="sigmoid(logit) >= threshold", threshold_fit="Validation only, global Jaccard",
+                                           data["y"][data["splits"] == "train"].sum(0), metric_suite),
+                       selected_epoch=best.epoch, selection=f"validation_{metric_suite}",
+                       decision="sigmoid(logit) >= threshold",
+                       threshold_fit="fixed 0.50" if metric_suite == "jaccard" else "Validation only, global Jaccard",
                        augmented_matches_held_out_removed=info["augmented_matches_held_out_removed"])
     else:
         summary.update(full_test=evaluate_metrics(y, p, predicted=predicted),
@@ -192,6 +193,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("--epochs and --batch-size must be positive")
@@ -201,7 +203,7 @@ def main():
     if args.action == "prepare":
         prepare(args.task, (args.data_root or PROJECT / ROOTS[args.task]).resolve(), output, args.seed)
     else:
-        train(output, args.seed, args.epochs, args.batch_size)
+        train(output, args.seed, args.epochs, args.batch_size, args.metric_suite)
 
 
 if __name__ == "__main__":

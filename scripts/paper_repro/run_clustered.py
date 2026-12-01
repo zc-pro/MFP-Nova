@@ -1,4 +1,4 @@
-"""Run one reproduced method on major15 and fine39 with traditional5 evaluation."""
+"""Run one reproduced method on major15/fine39 with explicit Validation selection."""
 import argparse
 import json
 import os
@@ -27,12 +27,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     parser.add_argument("--epochs", type=int, help="Override the author's maximum training schedule")
     parser.add_argument("--ss2-source", type=Path, help="SA-MTP-single SS2 files from the major15 query export")
     parser.add_argument("--sa-feature-source", type=Path,
                         help="Completed SA-MTP output; reuse sequence-only ESM2/SS2/graphs, never weights")
     parser.add_argument("--psipred-prefix", type=Path,
                         default=Path.home() / ".conda/envs/repro-features")
+    parser.add_argument("--metfan-feature-source", type=Path,
+                        help="Existing METFAN model output containing major15/fine39 feature caches")
     args = parser.parse_args()
     if args.paper_root is None:
         parser.error("Pass --paper-root or set PAPER_ROOT")
@@ -42,7 +45,7 @@ def main():
     data = args.data_root.resolve()
     output = args.output.resolve() / args.model
     script = f"{MODELS[args.model]}_therapep.py"
-    train_args = ["--seed", args.seed]
+    train_args = ["--seed", args.seed, "--metric-suite", args.metric_suite]
     if args.epochs is not None:
         train_args.extend(["--epochs", args.epochs])
 
@@ -80,6 +83,10 @@ def main():
         run(script, "prepare", "--repo", repo, "--task", task, "--data-root", data,
             "--output", run_dir, *prepare_args)
         if args.model == "METFAN":
+            if args.metfan_feature_source:
+                run(script, "train", "--repo", repo, "--output", run_dir, *train_args,
+                    "--feature-source", args.metfan_feature_source.resolve() / task)
+                continue
             run(script, "features", "--repo", repo, "--output", run_dir,
                 "--esm2", root / "pretrained/esm2_t33_650M_UR50D",
                 "--prott5", root / "pretrained/prot_t5_xl_half_uniref50-enc")

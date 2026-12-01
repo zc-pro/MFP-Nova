@@ -21,7 +21,7 @@ KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT / "src"))
 from mfp_nova.metrics import evaluate_metrics
 from mfp_nova.metric_protocol import format_primary
-from mfp_nova.paper_benchmark import CLUSTERED, traditional5_report, traditional5_selection
+from mfp_nova.paper_benchmark import CLUSTERED, traditional5_report, clustered_selection
 
 
 def fasta(path):
@@ -310,7 +310,8 @@ def predict(model, loader):
                            for x, _, mask, tokens, graph in loader])
 
 
-def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, feature_source=None):
+def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, feature_source=None,
+          metric_suite="traditional5"):
     from models.tppred import TPMLC_single
     from run_network import Model
     from utils.threshold_optimizer import find_optimal_threshold
@@ -351,7 +352,7 @@ def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, 
                 "threshold_protocol": "Val-only per-class F1 on 0.05..0.95 grid; single-class Val columns "
                                       "fixed at 0.5; fixed-0.5 results also reported"}
     if clustered:
-        settings["threshold_protocol"] = "Validation only, global Jaccard"
+        settings["threshold_protocol"] = "fixed 0.50" if metric_suite == "jaccard" else "Validation only, global Jaccard"
     if feature_source is not None:
         settings["feature_source"] = str(feature_source)
     print(json.dumps(settings, indent=2), flush=True)
@@ -375,9 +376,9 @@ def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, 
         history.append({"epoch": epoch, "train_loss": loss, "val_loss": val_loss})
         print(f"Epoch {epoch}/{epochs}: train={loss:.6f} val={val_loss:.6f}", flush=True)
         if clustered:
-            key, threshold, metrics = traditional5_selection(np.asarray(val_y), np.asarray(val_scores))
+            key, threshold, metrics = clustered_selection(np.asarray(val_y), np.asarray(val_scores), metric_suite)
             history[-1].update(threshold=float(threshold), traditional5=metrics)
-            print(f"Val threshold={threshold:.2f} {format_primary('traditional5', metrics)}", flush=True)
+            print(f"Val suite={metric_suite} threshold={threshold:.2f} {format_primary('traditional5', metrics)}", flush=True)
             improved = best_key is None or key > best_key
             if improved:
                 best_key, best_threshold = key, threshold
@@ -408,6 +409,7 @@ def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, 
         np.savez_compressed(result / f"{split}_predictions.npz", targets=dataset.y,
                             probabilities=probabilities, predicted=probabilities >= (best_threshold if clustered else thresholds),
                             thresholds=thresholds, label_names=np.array(info["labels"]),
+                            row_id=np.array([int(row["row_id"]) for row in dataset.rows]),
                             row_ids=np.array([int(row["row_id"]) for row in dataset.rows]),
                             ids=np.array([row["ID"] for row in dataset.rows]))
     y = datasets["test"].y
@@ -423,8 +425,8 @@ def train(output, repo, seed, epochs, warmup, batch_size, limit, run_name=None, 
                "project_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip()}
     if clustered:
         summary.update(traditional5_report(y, test_p, best_threshold, best_epoch, info["task"], info["labels"],
-                                           datasets["train"].y.sum(0)),
-                       selection="validation_traditional5")
+                                           datasets["train"].y.sum(0), metric_suite),
+                       selection=f"validation_{metric_suite}")
     else:
         positive = y[:, :48].any(1)
         summary.update(full_test=evaluate_metrics(y, test_p, threshold=thresholds),
@@ -456,6 +458,7 @@ def main():
     parser.add_argument("--warmup-epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--run-name", help="Training experiment name; existing output is never overwritten")
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     args = parser.parse_args()
     if min(args.epochs, args.batch_size, args.feature_batch_size) < 1 or min(args.warmup_epochs, args.limit_per_split) < 0:
         parser.error("epochs/batch sizes must be positive; warmup/limit must be nonnegative")
@@ -475,7 +478,8 @@ def main():
         repair_graphs(output)
     else:
         train(output, repo, args.seed, args.epochs, args.warmup_epochs, args.batch_size,
-              args.limit_per_split, args.run_name, args.feature_source.resolve() if args.feature_source else None)
+              args.limit_per_split, args.run_name, args.feature_source.resolve() if args.feature_source else None,
+              args.metric_suite)
 
 
 if __name__ == "__main__":

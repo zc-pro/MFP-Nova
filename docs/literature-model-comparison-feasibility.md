@@ -22,19 +22,7 @@ TheraPep-AI 使用作者源码构造模型及编码器，不复制到项目。�
 
 ### V100 准备与启动
 
-本次仅给 V100 命令。先将本轮脚本同步到服务器；不要在正在训练的工作树里更新源码。`BASE` 指已有主项目，`CODE` 为本轮新建的工作树；数据从 `BASE` 读取。本地准备完成不等于已经推送，按下面顺序同步。
-
-本机 PowerShell，仅提交本轮六个文件，推送到独立远程分支：
-
-```powershell
-cd D:\Data\Code\MFP-Nova
-$files = @('scripts/paper_repro/run_clustered.py', 'scripts/paper_repro/run_clustered_v100.sh',
-  'scripts/paper_repro/therapep_ai_therapep.py', 'scripts/paper_repro/summarize_clustered.py',
-  'src/mfp_nova/multimodal.py', 'docs/literature-model-comparison-feasibility.md')
-git add -- @files
-git commit --only -m "Prepare five paper baselines for therapeutic v2 on V100" -- @files
-git push origin HEAD:refs/heads/codex/paper-v2-v100
-```
+本次仅给 V100 命令。重训代码通过 `codex/paper-v2-v100` 分支发布；不要在正在训练的工作树里更新源码。`BASE` 指已有主项目，`CODE` 为本轮新建的工作树；数据从 `BASE` 读取。
 
 ```bash
 BASE="$HOME/wuzhencheng/projects/MFP-Nova"
@@ -99,13 +87,51 @@ find "$PAPER_OUT" -name comparison.json -print
 
 输出集中在本批 `runs/<实验名>_<时间戳>/`：每个模型/任务有独立 `task.json`、训练子目录、最佳权重、`comparison.json` 和 Val/Test 概率。汇总脚本读取保存的预测，核对当前队列的 row_id、标签顺序和目标后计算完整指标；不重新训练、推理或在 Test 上拟合阈值。
 
-汇总会为**同一最佳权重**分别输出 `val_global` 和 `fixed_0.50` 两种决策。当前 traditional5 批次复用训练时保存的 Val 全局阈值；若以后汇总固定阈值选模批次，其补充 global 阈值只从该权重保存的 Val 概率拟合。`selection_suite` 记录权重的原选模协议，`decision_rule` 记录当前评价的决策，不能将 traditional5 最佳权重的固定 0.50 补充结果写成“jaccard@0.5 选模结果”。后者需要下一批从头复训时，每轮按固定 0.50 的 Val Jaccard、样本 Prec、Cov、Micro-Recall、较早 epoch 排序；现有五个 paper 训练入口仍是 traditional5，不能仅修改命令名称切换。
+汇总会为**同一最佳权重**分别输出 `val_global` 和 `fixed_0.50` 两种决策。当前 traditional5 批次复用训练时保存的 Val 全局阈值；固定阈值选模批次的补充 global 阈值只从该权重保存的 Val 概率拟合。`selection_suite` 记录权重的原选模协议，`decision_rule` 记录当前评价的决策，不能将 traditional5 最佳权重的固定 0.50 补充结果写成“jaccard@0.5 选模结果”。五个 paper 训练入口现均支持 `--metric-suite traditional5|jaccard`；后者每轮按固定 0.50 的 Val Jaccard、样本 Prec、Cov、Micro-Recall、较早 epoch 排序，重新训练并选出独立候选。
 
 `summary.json` 保存原始比例，`metrics.csv` 的 `_pct` 列为百分数，同时列出 Sample Jaccard、Macro-AP、Micro-F1、MFP-F1、传统五指标、Micro-AP、Macro-F1 和 Tail-AP。MFP-F1 使用项目的独立功能轴，先合并子类，再抑制已有具体抗微生物功能时的泛抗微生物重复计数，最后判断是否至少两轴；后续与 DualPathMFP 比较必须沿用这个定义。
 
 `results.zip` 包含指标、配置、日志和已完成任务的预测，不含权重或 PLM 特征缓存。包内两份 NPZ 均含 `row_id`、兼容别名 `row_ids`、`targets`、`probabilities`、`label_names`；原始概率和原运行文件保持不变。后续 Expected Jaccard／Structured-EJ 应读取 `probabilities`，不要复用原 NPZ 的 `predicted`。任何校准、先验、解码参数或策略选择只用 Train／Val，固定后应用到独立 Test。Structured-EJ 的输入是否还需要联合分布或额外结构参数，须按 DualPathMFP 的实际解码接口对齐，不能从边际概率文件直接假定接口兼容。
 
 全部完成时为 **10 项训练、40 条指标记录**（两评价集 × 两种决策），其中 20 条是 Test。9 项完成时可先用 `--no-archive` 得到 36 条记录。第一批不需要为补齐这些报表重训；下一批 `jaccard@0.5` 另建时间戳运行目录，重新初始化可训练权重。统一解码得到的是同一决策规则下的整模型对照；各论文的输入、监督损失与训练预算不同，不能把所有分数差距都单独归因于表征。
+
+### 第二批 jaccard@0.5：先运行除 iMFP-LG 外的四模型
+
+第一批 iMFP-LG 仍在 GPU 2 上运行时，先用仍分配给本项目的 GPU 3／4／5 跑另四个模型。先获取最新分支，创建新工作树，保留第一批源码目录：
+
+```bash
+BASE="$HOME/wuzhencheng/projects/MFP-Nova"
+git -C "$BASE" fetch origin codex/paper-v2-v100
+JAC_CODE="$HOME/wuzhencheng/projects/MFP-Nova-paper-jaccard-$(date +%Y%m%d_%H%M%S)"
+git -C "$BASE" worktree add --detach "$JAC_CODE" FETCH_HEAD
+
+export PAPER_ROOT="$HOME/wuzhencheng/projects/reproduction"
+export PAPER_DATA="$BASE/data/therapeutic_2025_v2"
+export PAPER_MODERN="$HOME/.conda/envs/repro-modern/bin/python"
+export PAPER_IMFP="$HOME/.conda/envs/repro-imfp/bin/python"
+export PAPER_SUITE=jaccard
+export PAPER_MODELS="METFAN SA-MTP-single AMCL TheraPep-AI"
+export PAPER_TASKS="major15 fine39"
+export PAPER_SEED=42
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+
+FIRST_BATCH="${BASE}-paper-v2-20261201_011547/runs/paper_v2_traditional5_s42_20261201_014259"
+export PAPER_METFAN_FEATURE_SOURCE="$FIRST_BATCH/METFAN"
+export PAPER_SA_FEATURE_SOURCE="$FIRST_BATCH/SA-MTP-single/major15"
+export PAPER_OUT="$JAC_CODE/runs/paper_v2_jaccard_s42_$(date +%Y%m%d_%H%M%S)"
+
+nvidia-smi
+# 确认这三张卡仍属于本项目后启动。
+bash "$JAC_CODE/scripts/paper_repro/run_clustered_v100.sh" 3 4 5
+cat "$PAPER_OUT/jobs.tsv"
+tail -n 25 -F "$PAPER_OUT"/*.log
+```
+
+三个队列分别为 GPU 3：METFAN 两任务；GPU 4：SA-MTP-single 两任务；GPU 5：AMCL 两任务，再 TheraPep-AI 两任务。若有第四张空闲卡，将它作为第四个 GPU 参数传入，四模型各占一卡。脚本不会启动未列入 `PAPER_MODELS` 的 iMFP-LG，也不占用其现有 GPU 2。
+
+本批复用第一批冻结的 METFAN ESM2／ProtT5 特征和 SA-MTP 的 SS2／ESM2／图；METFAN 在复用前核对各划分的序列、标签位与行顺序，SA-MTP 核对完整查询列表。不会加载任何第一批可训练权重。METFAN 的 `metfan_jaccard.patch` 由启动脚本在该模型队列启动前应用一次，保持原损失与训练器，只扩展 Val 选模；因此应在第一批 METFAN 已结束后使用此启动方式。iMFP-LG 的仓库不做修改。
+
+日志应出现 `suite=jaccard threshold=0.50`。最终 `comparison.json` 的 `metric_protocol.metric_suite` 应为 `jaccard`、`threshold_strategy` 为 `fixed_0_5`，主结果阈值为 0.50；汇总脚本仍同时报告补充的 Val global 结果。四模型两任务完成时为 8 项训练、32 条评价记录；其中 16 条为 Test。等待第一批 iMFP-LG 完成后，可在新的运行目录设置 `PAPER_MODELS="iMFP-LG"`，用同一新入口和一张已分配 GPU 单独补跑，不混用第一批权重或结果。
 
 ## major15 和 fine39 的同类研究对照（旧版数据）
 

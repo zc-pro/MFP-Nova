@@ -42,7 +42,7 @@ def prepare(task, root, output):
     print(json.dumps(info, indent=2), flush=True)
 
 
-def train(repo, output, seed, epochs, batch_size):
+def train(repo, output, seed, epochs, batch_size, metric_suite="traditional5"):
     info = json.loads((output / "task.json").read_text(encoding="utf-8"))
     root = Path(info["data_root"])
     data = read_data(root, info["task"])
@@ -72,7 +72,7 @@ def train(repo, output, seed, epochs, batch_size):
     cfg.model_save_path = str(result / "model.bin")
     cfg.res_path = str(result / "test_predictions")
     if clustered:
-        best = BestTraditional5(cfg.model_save_path)
+        best = BestTraditional5(cfg.model_save_path, metric_suite)
         expected_val = data["y"][data["splits"] == "val"]
 
         def on_epoch(epoch, model, adjacency, loader, batches):
@@ -106,7 +106,7 @@ def train(repo, output, seed, epochs, batch_size):
         if not np.array_equal(arrays["targets"], data["y"][indices]):
             raise ValueError(f"{split} prediction labels differ from original CSV row order")
         p = arrays["probabilities"]
-        np.savez_compressed(path, **arrays, row_ids=data["rows"][indices], ids=data["ids"][indices],
+        np.savez_compressed(path, **arrays, row_id=data["rows"][indices], row_ids=data["rows"][indices], ids=data["ids"][indices],
                             label_names=np.array(info["labels"]), thresholds=np.full(cfg.num_labels, threshold),
                             predicted=p >= threshold if clustered else p > threshold)
     with np.load(result / "test_predictions.npz") as archive:
@@ -126,8 +126,8 @@ def train(repo, output, seed, epochs, batch_size):
     }
     if clustered:
         summary.update(traditional5_report(y, p, threshold, best.epoch, info["task"], info["labels"],
-                                           data["y"][data["splits"] == "train"].sum(0)),
-                       selected_epoch=best.epoch, selection="validation_traditional5", decision="probability >= threshold")
+                                           data["y"][data["splits"] == "train"].sum(0), metric_suite),
+                       selected_epoch=best.epoch, selection=f"validation_{metric_suite}", decision="probability >= threshold")
     else:
         predicted = p > 0.5
         summary.update(full_test=evaluate_metrics(y, p, predicted=predicted),
@@ -147,13 +147,14 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--metric-suite", choices=("traditional5", "jaccard"), default="traditional5")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("--epochs and --batch-size must be positive")
     if args.action == "prepare":
         prepare(args.task, (args.data_root or PROJECT / ROOTS[args.task]).resolve(), args.output.resolve())
     else:
-        train(args.repo.resolve(), args.output.resolve(), args.seed, args.epochs, args.batch_size)
+        train(args.repo.resolve(), args.output.resolve(), args.seed, args.epochs, args.batch_size, args.metric_suite)
 
 
 if __name__ == "__main__":

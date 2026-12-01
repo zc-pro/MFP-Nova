@@ -1,0 +1,29 @@
+--- a/train.py
++++ b/train.py
+@@ -221,10 +221,10 @@
+     # 训练变量
+     best_val_score = 0
+     best_epoch = 0
+-    clustered = getattr(args, "metric_suite", None) == "traditional5"
++    clustered = getattr(args, "metric_suite", None) in ("traditional5", "jaccard")
+     best_key = None
+     if clustered:
+-        from mfp_nova.paper_benchmark import traditional5_selection
++        from mfp_nova.paper_benchmark import clustered_selection
+         from mfp_nova.metric_protocol import format_primary
+     patience = 50
+     counter = 0
+@@ -351,11 +351,11 @@
+             # 评估验证集性能
+             val_preds, val_labels = np.asarray(val_preds), np.asarray(val_labels)
+             if clustered:
+-                key, threshold, fitted = traditional5_selection(val_labels, val_preds)
++                key, threshold, fitted = clustered_selection(val_labels, val_preds, args.metric_suite)
+                 val_thresholds = [float(threshold)] * val_labels.shape[1]
+                 val_metrics = evaluate(val_preds, val_labels, thresholds=val_thresholds)
+                 val_metrics["selection_key"] = key
+-                print(f"Val epoch={epoch} threshold={threshold:.2f} "
++                print(f"Val epoch={epoch} suite={args.metric_suite} threshold={threshold:.2f} "
+                       f"{format_primary('traditional5', fitted)}", flush=True)
+             else:
+                 val_metrics = evaluate(val_preds, val_labels)
