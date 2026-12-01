@@ -127,6 +127,12 @@ def main(argv=None):
                              help="DualPath-MFP: enable Path B HybridTreeHead (auto-discovered __ hierarchy; flat fallback)")
             sub.add_argument("--hier-tree-weight", type=float,
                              help="DualPath-MFP: HybridTreeHead auxiliary loss weight (default 0.30)")
+            sub.add_argument("--compact-branches", action="store_true",
+                             help="DualPath-MFP: prune Path A unused prototype/factor slots and Path C dead embeddings")
+            sub.add_argument("--real-stereo-caps", action="store_true",
+                             help="DualPath-MFP: separate real experimental N/C/PTM mods from HELM [ac]/[am], condition StereoCapGate on sequence state, and add D-AA chirality to Path C")
+            sub.add_argument("--b-rich-readout", action="store_true",
+                             help="DualPath-MFP: Path B gated FFN readout, training-only b_latent head (decoder_depth=0), and amphipathic moment token")
             sub.add_argument("--esm-tail-layer", type=int,
                              help="DualPath-MFP: enable DualAdapterESMTail LoRA from prefix layer (e.g. 29)")
             sub.add_argument("--esm-lr", type=float,
@@ -563,6 +569,18 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--hier-tree-weight requires --model dualpath_mfp")
                 config.setdefault("loss", {})["hier_tree"] = args.hier_tree_weight
+            if getattr(args, "compact_branches", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--compact-branches requires --model dualpath_mfp")
+                config.setdefault("model", {})["compact_branches"] = True
+            if getattr(args, "real_stereo_caps", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--real-stereo-caps requires --model dualpath_mfp")
+                config.setdefault("model", {})["real_stereo_caps"] = True
+            if getattr(args, "b_rich_readout", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--b-rich-readout requires --model dualpath_mfp")
+                config.setdefault("model", {})["b_rich_readout"] = True
             if getattr(args, "esm_tail_layer", None) is not None:
                 if args.model != DUALPATH_MFP:
                     parser.error("--esm-tail-layer requires --model dualpath_mfp")

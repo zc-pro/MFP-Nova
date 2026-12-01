@@ -173,6 +173,44 @@ def extract_terminal_caps(tokens):
     return localize_terminal_chemistry(tokens)[1]
 
 
+def extract_real_mod_flags(tokens):
+    """Experimental-only [real_n_ac, real_c_am, has_cyclic, has_other_ptm] ignoring HELM [ac]/[am] placeholders."""
+    n_aliases = {"acetylation", "acetyl", "n-acetylation", "n-acetyl"}
+    c_aliases = {"amidation", "amide", "c-amidation", "c-terminal amidation"}
+    real_n_ac = False
+    real_c_am = False
+    has_cyclic = False
+    has_other_ptm = False
+    for raw in tokens:
+        t = str(raw)
+        low = t.casefold()
+        if t.startswith("N-terminal modification:"):
+            val = t.split(":", 1)[1].strip().casefold()
+            if val in n_aliases:
+                real_n_ac = True
+            elif "cycl" in val:
+                has_cyclic = True
+            elif val:
+                has_other_ptm = True
+        elif t.startswith("C-terminal modification:"):
+            val = t.split(":", 1)[1].strip().casefold()
+            if val in c_aliases:
+                real_c_am = True
+            elif "cycl" in val:
+                has_cyclic = True
+            elif val:
+                has_other_ptm = True
+        elif t.startswith("Post translation modifications:"):
+            val = t.split(":", 1)[1].strip().casefold()
+            if "cycl" in val:
+                has_cyclic = True
+            elif val:
+                has_other_ptm = True
+        elif low.startswith("connection:"):
+            has_cyclic = True
+    return [real_n_ac, real_c_am, has_cyclic, has_other_ptm]
+
+
 class MultimodalData:
     def __init__(self, root, track, statistics=None, min_support=20, max_factors=32, sequence_only=False,
                  sequence_chemistry=False, train_indices=None, localize_terminals=False):
@@ -256,6 +294,7 @@ class MultimodalData:
             raise ValueError("Chemical records differ from array row_id order")
         self.chemical, self.residue_chemical = [], []
         self.terminal_caps = []
+        self.real_mod_flags = []
         if self.localize_terminals:
             self.terminal_chemical = []
         self.source = []
@@ -272,6 +311,7 @@ class MultimodalData:
             if len(parts)>1 and parts[1]:
                 global_tokens.append("connection:"+parts[1])
             self.terminal_caps.append(extract_terminal_caps(global_tokens))
+            self.real_mod_flags.append(extract_real_mod_flags(global_tokens))
             if self.localize_terminals:
                 global_tokens, terminal = localize_terminal_chemistry(global_tokens)
                 self.terminal_chemical.append(terminal)
@@ -286,7 +326,8 @@ class MultimodalData:
         vocab = self.statistics["chemical_vocab"]
         inputs = {"chemical": torch.tensor([vocab.get(t, 1) for t in self.chemical[i]] or [0]),
                   "residue_chem": torch.tensor([vocab.get(t, 1) for t in self.residue_chemical[i]] or [0]*length),
-                  "terminal_caps": torch.tensor(self.terminal_caps[i], dtype=torch.bool)}
+                  "terminal_caps": torch.tensor(self.terminal_caps[i], dtype=torch.bool),
+                  "real_mod_flags": torch.tensor(self.real_mod_flags[i], dtype=torch.bool)}
         if self.localize_terminals:
             inputs["terminal_chemical"] = torch.tensor(self.terminal_chemical[i], dtype=torch.bool)
         return inputs
@@ -583,6 +624,7 @@ def prepare_sequence_inputs(raw, statistics):
 
     raw_chemistry = raw.get("chemical_tokens", np.full((b, 1), ""))
     caps = [extract_terminal_caps([str(t) for t in row if str(t)]) for row in raw_chemistry]
+    real_mods = [extract_real_mod_flags([str(t) for t in row if str(t)]) for row in raw_chemistry]
     chemistry = raw_chemistry
     localized = statistics.get("localized_terminal_chemistry")
     if localized:
@@ -595,6 +637,7 @@ def prepare_sequence_inputs(raw, statistics):
         "chemical": chemical_ids(chemistry),
         "residue_chem": chemical_ids(raw.get("residue_chem_tokens", np.full((b, length), ""))),
         "terminal_caps": np.asarray(caps, dtype=bool).reshape(b, 2),
+        "real_mod_flags": np.asarray(real_mods, dtype=bool).reshape(b, 4),
     }
     if localized:
         arrays["terminal_chemical"] = np.asarray([terminal for _, terminal in localized_rows], dtype=bool).reshape(b, 2)

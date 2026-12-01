@@ -630,6 +630,141 @@ def test_direction_2b_generic_hier_tree_discovery_fallback_and_isolation():
     assert ev["logits"].shape == (2, 39) and torch.isfinite(ev["logits"]).all()
 
 
+def test_step_b1_plus_optimizations():
+    """Verify Step B1+ opt-in upgrades: compact zero-dead-param branches, real mod flags,
+    sequence-conditioned StereoCapGate, Path C chirality, Path B rich readout + b_latent,
+    padding invariance, and strict branch gradient isolation.
+    """
+    from mfp_nova.data import PeptideData
+    from mfp_nova.models.dualpath_mfp import DualPathMFP, extract_stereo_cap_features
+    from mfp_nova.models.theraset import TheraSet
+    from mfp_nova.multimodal import collate_multimodal, extract_real_mod_flags, label_statistics
+    from test_stage2_dualpath import _make_sample
+
+    # 1) Real experimental modification flags ignore HELM [ac]/[am] placeholders.
+    assert extract_real_mod_flags(["[ac]", "[am]"]) == [False, False, False, False]
+    assert extract_real_mod_flags(["[ac]", "N-terminal modification:Acetylation", "[am]"]) == [True, False, False, False]
+    assert extract_real_mod_flags(["C-terminal modification:Amidation"]) == [False, True, False, False]
+    assert extract_real_mod_flags(["Post translation modifications:cyclic peptide", "connection:1:R1-8:R2"]) == [False, False, True, False]
+    assert extract_real_mod_flags(["N-terminal modification:FITC"]) == [False, False, False, True]
+
+    # 2) Compact Path A (prototype_count=1) matches legacy (prototype_count=4, prototype_readout=False) in eval.
+    v1 = PeptideData("data/therapeutic_2025", "fine39")
+    rng = np.random.default_rng(123)
+    y_sub = (rng.random((16, 39)) < 0.15).astype(np.float32)
+    y_sub[:, 0] = 1.0
+    stats = label_statistics(y_sub, np.arange(16), v1.labels)
+
+    torch.manual_seed(7)
+    ts_old = TheraSet(32, 39, 16, stats, dim=64, heads=4, dropout=0.0, cnn_channels=16, pair_dim=16,
+                      context_depth=1, property_depth=1, decoder_depth=2, peptide_input_dim=16,
+                      label_context=False, prototype_readout=False, terminal_features=True, compact=False).eval()
+    ts_new = TheraSet(32, 39, 16, stats, dim=64, heads=4, dropout=0.0, cnn_channels=16, pair_dim=16,
+                      context_depth=1, property_depth=1, decoder_depth=2, peptide_input_dim=16,
+                      label_context=False, prototype_readout=False, terminal_features=True, compact=True).eval()
+    assert ts_new.active.shape == (39, 1)
+    assert all(blk.factor_read is None for blk in ts_new.decoder)
+    sd_old, sd_new = ts_old.state_dict(), ts_new.state_dict()
+    for k in sd_new:
+        if k == "prototype_coefficients":
+            sd_new[k] = sd_old[k][:, :1, :].clone()
+        elif k == "active":
+            sd_new[k] = sd_old[k][:, :1].clone()
+        else:
+            sd_new[k] = sd_old[k].clone()
+    ts_new.load_state_dict(sd_new)
+    s_short = _make_sample(9, seed=10)
+    s_long = _make_sample(16, seed=11)
+    for s in (s_short, s_long):
+        s["y"] = torch.zeros(39)
+        s["y"][0] = 1.0
+        s["real_mod_flags"] = torch.tensor([False, False, False, False], dtype=torch.bool)
+    b_cmp = collate_multimodal([s_short, s_long])
+    with torch.no_grad():
+        assert torch.allclose(ts_old(b_cmp)["logits"], ts_new(b_cmp)["logits"], atol=1e-5)
+
+    # 3) Full Step B1+ model: zero dead params, b_latent active, conditioned StereoCapGate, Path C chirality, padding invariance, branch isolation.
+    m = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=1, b_prop_depth=1, b_latent_count=6, b_latent_depth=1, b_decoder_depth=0,
+        use_aa34_path=True, full_branch_rdrop=True, clean_span_mask=True,
+        use_stereo_gate=True, use_hier_tree=True,
+        compact_branches=True, real_stereo_caps=True, b_rich_readout=True,
+        placeholder_chem_ids=[2, 3],
+    )
+    assert m.path_b.latent_head is not None
+    assert m.path_c.cnn.d is not None and m.path_c.cnn.chem is None
+    assert m.stereo_gate_a.context_dim == 64
+
+    s_unmod = _make_sample(9, seed=21)
+    s_mod = _make_sample(15, seed=22)
+    s_unmod["d"].zero_()
+    s_unmod["real_mod_flags"] = torch.tensor([False, False, False, False], dtype=torch.bool)
+    s_mod["real_mod_flags"] = torch.tensor([True, False, True, False], dtype=torch.bool)
+    for s in (s_unmod, s_mod):
+        s["y"] = torch.zeros(39)
+        s["y"][1] = 1.0
+    batch = collate_multimodal([s_unmod, s_mod])
+    sf = extract_stereo_cap_features(batch, use_real_caps=True)
+    assert sf.shape == (2, 8) and float(sf[0].abs().sum()) == 0.0 and float(sf[1, 4]) == 1.0 and float(sf[1, 6]) == 1.0
+
+    # Zero dead params (grad is None) across full compute_loss backward
+    m.train()
+    loss, terms, out = m.compute_loss(
+        batch,
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "b_latent": 0.15, "modality_dropout": 0.0, "rdrop": 0.1, "sym_rank": 0.04, "hier_tree": 0.30},
+        return_output=True,
+    )
+    assert "b_latent" in terms and "hier_tree" in terms and "path_b_latent" in out
+    loss.backward()
+    dead = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+    assert dead == [], f"Unexpected dead parameters: {dead}"
+
+    # Sequence-conditioned StereoCapGate: exact 0 for unmodified, sequence-sensitive for modified
+    with torch.no_grad():
+        m.stereo_gate_a.net[-1].weight.fill_(0.1)
+        m.stereo_gate_b.net[-1].weight.fill_(0.1)
+        ctx1 = torch.randn(2, 64)
+        ctx2 = torch.randn(2, 64)
+        g1 = m.stereo_gate_a(sf, ctx1)
+        g2 = m.stereo_gate_a(sf, ctx2)
+        assert float(g1[0].abs().max()) == 0.0
+        assert float((g1[1] - g2[1]).abs().max()) > 1e-4
+
+    # Path C responds to D-AA flips
+    m.eval()
+    with torch.no_grad():
+        s_l = _make_sample(10, seed=30)
+        s_l["d"].zero_()
+        s_l["real_mod_flags"] = torch.tensor([False, False, False, False], dtype=torch.bool)
+        s_d = dict(s_l, d=torch.ones_like(s_l["d"]))
+        c_l = m.path_c(m._prepare_shared(collate_multimodal([s_l])))["logits"]
+        c_d = m.path_c(m._prepare_shared(collate_multimodal([s_d])))["logits"]
+        assert float((c_l - c_d).abs().max()) > 1e-4
+
+        # Mixed-length padding invariance for full B1+ model
+        p_solo = m(collate_multimodal([s_unmod]))["logits"]
+        p_pad = m(collate_multimodal([s_unmod, s_mod]))["logits"][:1]
+        assert torch.allclose(p_solo, p_pad, atol=1e-4)
+
+    # Strict zero gradient crosstalk between Path A, Path B, Path C
+    m.train()
+    for target_key, active_mod, silent_mods in (
+        ("path_a_logits", m.path_a, (m.path_b, m.path_c)),
+        ("path_b_logits", m.path_b, (m.path_a, m.path_c)),
+        ("path_c_logits", m.path_c, (m.path_a, m.path_b)),
+    ):
+        m.zero_grad()
+        out_iso = m(batch)
+        out_iso[target_key].sum().backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in active_mod.parameters())
+        for sm in silent_mods:
+            assert all(p.grad is None or p.grad.abs().sum() == 0 for p in sm.parameters())
+
+
+
 
 
 

@@ -44,7 +44,7 @@ def residue_encoding():
     return F.pad(torch.cat([torch.eye(20), properties], -1), (0, 0, 1, 0))
 
 
-def dual_terminal_features(batch):
+def dual_terminal_features(batch, use_real_caps=False):
     """Padding-invariant N/C-terminal relative position and localized cap indicators [B, L, 7]."""
     mask = batch["mask"]
     bsz, width = mask.shape
@@ -56,9 +56,12 @@ def dual_terminal_features(batch):
     near_n = (idx < 3.0).float()
     near_c = ((lengths - 1.0 - idx) < 3.0).float()
     log_len = ((lengths + 1.0).log() / math.log(75.0)).expand(bsz, width)
-    cap_source = batch.get("terminal_chemical")
-    if cap_source is None:
-        cap_source = batch.get("terminal_caps")
+    if use_real_caps and "real_mod_flags" in batch:
+        cap_source = batch["real_mod_flags"][:, :2]
+    else:
+        cap_source = batch.get("terminal_chemical")
+        if cap_source is None:
+            cap_source = batch.get("terminal_caps")
     if cap_source is not None:
         term = cap_source.float()
         n_cap = term[:, 0:1] * (idx == 0).float()
@@ -73,15 +76,18 @@ def dual_terminal_features(batch):
 class MotifCNN(nn.Module):
     """Two parallel 3/5/7/9 CNN stages; retain stage-two maps before max pooling."""
 
-    def __init__(self, vocab_size, channels, dropout, chemical_evidence, short_only=False, terminal_features=False):
+    def __init__(self, vocab_size, channels, dropout, chemical_evidence, short_only=False, terminal_features=False,
+                 compact=False, chirality_only=False, use_real_caps=False):
         super().__init__()
         self.chemical_evidence = chemical_evidence
+        self.chirality_only = chirality_only
+        self.use_real_caps = use_real_caps
         kernels = (3,) if short_only else (3, 5, 7, 9)
         self.output_channels = len(kernels) * channels
         self.register_buffer("encoding", residue_encoding())
         self.input = nn.Linear(34, 64)
-        self.d = nn.Embedding(2, 64)
-        self.chem = nn.Embedding(vocab_size, 64, padding_idx=0)
+        self.d = nn.Embedding(2, 64) if (chemical_evidence or chirality_only or not compact) else None
+        self.chem = nn.Embedding(vocab_size, 64, padding_idx=0) if (chemical_evidence or not compact) else None
         self.terminal_proj = nn.Linear(7, 64) if terminal_features else None
         if self.terminal_proj is not None:
             nn.init.zeros_(self.terminal_proj.weight)
@@ -99,8 +105,13 @@ class MotifCNN(nn.Module):
         if self.chemical_evidence:
             global_chem = masked_mean(self.chem(batch["chemical"]), batch["chemical"] != 0)
             x = x + self.d(batch["d"]) + self.chem(batch["residue_chem"]) + global_chem[:, None]
+        elif self.chirality_only and self.d is not None and "d" in batch:
+            x = x + self.d(batch["d"])
         if self.terminal_proj is not None:
-            x = x + self.terminal_proj(dual_terminal_features(batch))
+            term = batch.get("_shared_terminal_features")
+            if term is None:
+                term = dual_terminal_features(batch, use_real_caps=self.use_real_caps)
+            x = x + self.terminal_proj(term)
         return x.masked_fill(~batch["mask"][..., None], 0)
 
     def first_maps(self, batch, inputs=None):
@@ -174,7 +185,7 @@ class FactorizedPairs(nn.Module):
 class EvidenceDecoder(nn.Module):
     """Separate modality reads, label-specific scale selection and small factor context."""
 
-    def __init__(self, dim, heads, pair_dim, dropout, factor_count, prototype_count):
+    def __init__(self, dim, heads, pair_dim, dropout, factor_count, prototype_count, use_label_context=True):
         super().__init__()
         self.prototype_count = prototype_count
         self.motif = Attention(dim, heads, dropout)
@@ -186,9 +197,15 @@ class EvidenceDecoder(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(dim, elementwise_affine=False) for _ in range(5)])
         self.source_score = nn.Sequential(nn.Linear(2*dim, dim//2), nn.GELU(), nn.Linear(dim//2, 1))
         self.ff = FeedForward(dim, 2, dropout)
-        self.factors = nn.Parameter(torch.randn(factor_count, dim)*.02)
-        self.factor_read, self.factor_write = Attention(dim, heads, dropout), Attention(dim, heads, dropout)
-        self.factor_scale = nn.Parameter(torch.tensor(.1))
+        if use_label_context:
+            self.factors = nn.Parameter(torch.randn(factor_count, dim)*.02)
+            self.factor_read, self.factor_write = Attention(dim, heads, dropout), Attention(dim, heads, dropout)
+            self.factor_scale = nn.Parameter(torch.tensor(.1))
+        else:
+            self.factors = None
+            self.factor_read = None
+            self.factor_write = None
+            self.factor_scale = None
 
     def forward(self, query, query_mask, motifs, context, context_mask, properties, property_mask,
                 geometry, geometry_mask, reliability, residues, pairs, geometric_pairs, pair_quality,
@@ -212,7 +229,7 @@ class EvidenceDecoder(nn.Module):
         score = self.source_score(torch.cat([query[:, :, None].expand_as(values), values], -1)).squeeze(-1)
         routing = score.masked_fill(~source_present[:, None], float("-inf")).softmax(-1)
         query = self.ff(query + (routing[..., None]*values).sum(2), query_mask)
-        if label_context:
+        if label_context and self.factor_read is not None:
             factors = self.factors[None].expand(query.shape[0], -1, -1)
             factor_mask = torch.ones(factors.shape[:2], dtype=torch.bool, device=mask.device)
             # One state per label: labels with more prototypes must not occupy
@@ -233,7 +250,8 @@ class TheraSet(nn.Module):
                  contextual_evidence=True, property_evidence=True, structure_evidence=True,
                  chemical_evidence=True, pair_readout=True, prototype_readout=True,
                  label_context=True, b0_backbone=False, b0_local_max=False, b0_local_cnn=False,
-                 order_evidence=False, v5_mode=None, terminal_features=False):
+                 order_evidence=False, v5_mode=None, terminal_features=False,
+                 compact=False, use_real_caps=False):
         super().__init__()
         self.statistics = statistics
         self.evidence_decoder = evidence_decoder
@@ -260,7 +278,7 @@ class TheraSet(nn.Module):
                 self.b0_backbone.label_bias.copy_(prior)
             return
         self.cnn = MotifCNN(vocab_size, cnn_channels, dropout, chemical_evidence,
-                            terminal_features=terminal_features)
+                            terminal_features=terminal_features, compact=compact, use_real_caps=use_real_caps)
         if v5_mode is None:
             self.direct = motif_classifier(self.cnn.output_channels, num_labels, dropout)
             with torch.no_grad():
@@ -282,15 +300,19 @@ class TheraSet(nn.Module):
             from .theraset_v5 import V5Readout
             self.v5_readout = V5Readout(statistics["labels"], prior, dim, heads, pair_dim, dropout, v5_mode)
             return
+        eff_prototypes = 1 if (compact and not prototype_readout) else prototype_count
         self.label_queries = nn.Parameter(torch.randn(num_labels, dim)*.02)
         self.prototype_bank = nn.Parameter(torch.randn(prototype_bank, dim)*.1)
-        self.prototype_coefficients = nn.Parameter(torch.randn(num_labels, prototype_count, prototype_bank)*.2)
-        counts = torch.tensor(statistics["prototype_counts"]).clamp(1, prototype_count)
+        self.prototype_coefficients = nn.Parameter(torch.randn(num_labels, eff_prototypes, prototype_bank)*.2)
+        counts = torch.tensor(statistics["prototype_counts"]).clamp(1, eff_prototypes)
         if not prototype_readout:
             counts = torch.ones_like(counts)
-        self.register_buffer("active", torch.arange(prototype_count)[None] < counts[:, None])
-        self.decoder = nn.ModuleList([EvidenceDecoder(dim, heads, pair_dim, dropout, factor_count, prototype_count)
-                                      for _ in range(decoder_depth)])
+        self.register_buffer("active", torch.arange(eff_prototypes)[None] < counts[:, None])
+        self.decoder = nn.ModuleList([
+            EvidenceDecoder(dim, heads, pair_dim, dropout, factor_count, eff_prototypes,
+                            use_label_context=(label_context if compact else True))
+            for _ in range(decoder_depth)
+        ])
         self.output_norm = nn.LayerNorm(dim)
         self.label_weights = nn.Parameter(torch.randn(num_labels, dim)/math.sqrt(dim))
         self.register_buffer("prior", prior)

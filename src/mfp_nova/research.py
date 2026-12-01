@@ -916,6 +916,9 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
         args["bio_statistics"] = source.statistics["bio_labels"]
     if family_supervision:
         args["family_statistics"] = source.statistics["function_auxiliary"]
+    if config["model_name"] == DUALPATH_MFP and args.get("real_stereo_caps", False):
+        chem_vocab = source.statistics.get("chemical_vocab", {})
+        args["placeholder_chem_ids"] = [chem_vocab[k] for k in ("[ac]", "[am]") if k in chem_vocab]
     model = make_model(config["model_name"], args).to(device)
     if primary and config["model_name"] == DUALPATH_MFP and getattr(model.path_b, "hier_info", None) is not None:
         info = model.path_b.hier_info

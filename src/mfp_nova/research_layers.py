@@ -390,6 +390,7 @@ def reconstruction_loss(output, original, hidden):
 
 
 _UNKNOWN_CHILD_CACHE = {}
+_FINE39_PROJ_CACHE = {}
 
 
 def _unknown_child_tensor(statistics, device):
@@ -401,6 +402,23 @@ def _unknown_child_tensor(statistics, device):
         cached = unknown_unmeasured_child_matrix(key)
         _UNKNOWN_CHILD_CACHE[key] = cached
     return torch.as_tensor(cached, device=device, dtype=torch.float32)
+
+
+def _fine39_proj_tensors(labels, device):
+    from .multimodal import function_projection
+
+    key = tuple(labels)
+    cached = _FINE39_PROJ_CACHE.get(key)
+    if cached is None:
+        proj = function_projection(list(key), "fine39")
+        unk = [label.endswith("__unknown") for label in key]
+        cached = (proj, unk)
+        _FINE39_PROJ_CACHE[key] = cached
+    proj, unk = cached
+    return (
+        torch.as_tensor(proj, device=device, dtype=torch.float32),
+        torch.as_tensor(unk, device=device, dtype=torch.bool),
+    )
 
 
 def unknown_unmeasured_mask(targets, statistics):
@@ -426,12 +444,10 @@ def unlabeled_weights(targets, statistics, unknown_weight=.3, unknown_aware=Fals
             ambiguous = unknown_unmeasured_mask(targets, statistics)
             weak_weight = torch.where(ambiguous, weak_weight * float(unknown_child_scale), weak_weight)
         else:
-            from .multimodal import function_projection
-            projection = torch.tensor(function_projection(labels, "fine39"), device=targets.device)
-            unknown = torch.tensor([label.endswith("__unknown") for label in labels], device=targets.device)
-            unknown_parent = (targets*unknown)@projection
-            ambiguous = (unknown_parent@projection.T)>0
-            weak_weight = torch.where(ambiguous & ~unknown, weak_weight*.25, weak_weight)
+            projection, unknown = _fine39_proj_tensors(labels, targets.device)
+            unknown_parent = (targets * unknown) @ projection
+            ambiguous = (unknown_parent @ projection.T) > 0
+            weak_weight = torch.where(ambiguous & ~unknown, weak_weight * .25, weak_weight)
     return weak_weight
 
 

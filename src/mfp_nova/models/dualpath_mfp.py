@@ -46,11 +46,12 @@ def _residue_ph_charges(ph):
 
 
 class InvariantPropertyEncoder(nn.Module):
-    """1 always-available intrinsic sequence biophysics token + 8 high-purity external property tokens (+2 v2 tokens)."""
+    """1 always-available intrinsic sequence biophysics token + 8 high-purity external property tokens (+optional amphipathic/v2)."""
 
-    def __init__(self, dim, heads, dropout, depth=2, biophysics_v2=False):
+    def __init__(self, dim, heads, dropout, depth=2, biophysics_v2=False, amphipathic_token=False):
         super().__init__()
         self.biophysics_v2 = biophysics_v2
+        self.amphipathic_token = amphipathic_token and not biophysics_v2
         self.register_buffer("aa_props", residue_encoding())
         self.intrinsic = nn.Sequential(nn.Linear(70, dim), nn.GELU(), nn.LayerNorm(dim))
         self.core_proj = nn.ModuleList([nn.Linear(2 * len(g), dim) for g in CORE_PHYS_GROUPS])
@@ -63,6 +64,10 @@ class InvariantPropertyEncoder(nn.Module):
             self.ph_cap_proj = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.LayerNorm(dim))
             self.amphipathic_proj = nn.Sequential(nn.Linear(18, dim), nn.GELU(), nn.LayerNorm(dim))
             self.v2_group_embed = nn.Parameter(torch.randn(2, dim) * 0.02)
+        elif self.amphipathic_token:
+            self.register_buffer("eisenberg", torch.tensor(EISENBERG_HYDRO, dtype=torch.float32))
+            self.amphipathic_proj = nn.Sequential(nn.Linear(18, dim), nn.GELU(), nn.LayerNorm(dim))
+            self.amphi_group_embed = nn.Parameter(torch.randn(1, dim) * 0.02)
         self.layers = nn.ModuleList([TransformerBlock(dim, heads, dropout) for _ in range(depth)])
 
     def _intrinsic_token(self, aa, mask):
@@ -75,6 +80,29 @@ class InvariantPropertyEncoder(nn.Module):
         net_charge = enc[:, :, 20].sum(dim=1, keepdim=True) / 10.0
         log_len = (length + 1.0).log() / math.log(75.0)
         return self.intrinsic(torch.cat([mean, std, net_charge, log_len], dim=-1))
+
+    def _amphipathic_token(self, aa, mask):
+        valid = mask.float()
+        length = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+        h_seq = (self.eisenberg[aa] * valid).unsqueeze(1)  # [B, 1, L]
+        m_seq = valid.unsqueeze(1)
+        moments = []
+        for win in (7, 11, 15):
+            ones = torch.ones((1, 1, win), device=aa.device, dtype=torch.float32)
+            denom = F.conv1d(m_seq, ones, padding=win // 2).clamp_min(1.0)
+            rel = torch.arange(win, device=aa.device, dtype=torch.float32) - (win // 2)
+            for deg in (100.0, 120.0, 180.0):
+                omega = math.radians(deg)
+                k_cos = torch.cos(omega * rel).view(1, 1, win)
+                k_sin = torch.sin(omega * rel).view(1, 1, win)
+                re = F.conv1d(h_seq, k_cos, padding=win // 2)
+                im = F.conv1d(h_seq, k_sin, padding=win // 2)
+                mu = torch.sqrt(re.square() + im.square() + 1e-8) / denom
+                mu = mu.squeeze(1)
+                mu_mean = (mu * valid).sum(dim=1, keepdim=True) / length
+                mu_max = mu.masked_fill(~mask, 0.0).amax(dim=1, keepdim=True)
+                moments.extend([mu_max, mu_mean])
+        return self.amphipathic_proj(torch.cat(moments, dim=-1))
 
     def _biophysics_v2_tokens(self, aa, batch):
         mask = batch["mask"]
@@ -96,27 +124,7 @@ class InvariantPropertyEncoder(nn.Module):
             q74 / length, q55 / length,
         ], dim=-1)
         ph_tok = self.ph_cap_proj(ph_feats)
-
-        h_seq = (self.eisenberg[aa] * valid).unsqueeze(1)  # [B, 1, L]
-        m_seq = valid.unsqueeze(1)
-        moments = []
-        for win in (7, 11, 15):
-            ones = torch.ones((1, 1, win), device=aa.device, dtype=torch.float32)
-            denom = F.conv1d(m_seq, ones, padding=win // 2).clamp_min(1.0)
-            rel = torch.arange(win, device=aa.device, dtype=torch.float32) - (win // 2)
-            for deg in (100.0, 120.0, 180.0):
-                omega = math.radians(deg)
-                k_cos = torch.cos(omega * rel).view(1, 1, win)
-                k_sin = torch.sin(omega * rel).view(1, 1, win)
-                re = F.conv1d(h_seq, k_cos, padding=win // 2)
-                im = F.conv1d(h_seq, k_sin, padding=win // 2)
-                mu = torch.sqrt(re.square() + im.square() + 1e-8) / denom
-                mu = mu.squeeze(1)
-                mu_mean = (mu * valid).sum(dim=1, keepdim=True) / length
-                mu_max = mu.masked_fill(~mask, 0.0).amax(dim=1, keepdim=True)
-                moments.extend([mu_max, mu_mean])
-        amphi_tok = self.amphipathic_proj(torch.cat(moments, dim=-1))
-        return ph_tok, amphi_tok
+        return ph_tok, self._amphipathic_token(aa, mask)
 
     def forward(self, batch, clean_aa):
         mask = batch["mask"]
@@ -147,6 +155,11 @@ class InvariantPropertyEncoder(nn.Module):
             v2_m = mask.any(dim=1, keepdim=True).expand(-1, 2)
             x = torch.cat([x, v2_x * v2_m.unsqueeze(-1)], dim=1)
             m = torch.cat([m, v2_m], dim=1)
+        elif self.amphipathic_token:
+            amphi_tok = self._amphipathic_token(clean_aa, mask).unsqueeze(1) + self.amphi_group_embed.unsqueeze(0)
+            amphi_m = mask.any(dim=1, keepdim=True)
+            x = torch.cat([x, amphi_tok * amphi_m.unsqueeze(-1)], dim=1)
+            m = torch.cat([m, amphi_m], dim=1)
         for layer in self.layers:
             x = layer(x, m)
         return x, m
@@ -211,7 +224,7 @@ class GlobalBottleneckPath(nn.Module):
                  dim=256, heads=8, pair_dim=32, seq_depth=2, prop_depth=2, latent_count=24,
                  latent_depth=4, decoder_depth=0, dropout=0.25, span_mask_prob=0.15,
                  clean_span_mask=False, biophysics_v2=False, use_bio_head=False, bio_statistics=None,
-                 use_hier_tree=False):
+                 use_hier_tree=False, b_rich_readout=False, use_real_caps=False):
         super().__init__()
         if use_hier_tree and use_bio_head:
             raise ValueError("use_hier_tree and use_bio_head are mutually exclusive")
@@ -219,6 +232,8 @@ class GlobalBottleneckPath(nn.Module):
         self.decoder_depth = decoder_depth
         self.use_bio_head = use_bio_head
         self.use_hier_tree = use_hier_tree
+        self.b_rich_readout = b_rich_readout
+        self.use_real_caps = use_real_caps
         self.plm_proj = nn.Linear(input_dim + peptide_input_dim, dim)
         self.aa_emb = nn.Embedding(21, dim, padding_idx=0)
         self.d_emb = nn.Embedding(2, dim)
@@ -228,7 +243,10 @@ class GlobalBottleneckPath(nn.Module):
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim)) if (decoder_depth > 0 or clean_span_mask) else None
         self.global_chem_layer = nn.Sequential(nn.Linear(2 * dim, dim), nn.GELU(), nn.LayerNorm(dim))
 
-        self.properties = InvariantPropertyEncoder(dim, heads, dropout, depth=prop_depth, biophysics_v2=biophysics_v2)
+        self.properties = InvariantPropertyEncoder(
+            dim, heads, dropout, depth=prop_depth,
+            biophysics_v2=biophysics_v2, amphipathic_token=(b_rich_readout and not biophysics_v2),
+        )
         self.geom_node = nn.Sequential(nn.Linear(16, dim), nn.GELU(), nn.LayerNorm(dim))
         self.dssp_emb = nn.Embedding(10, dim)
         self.geom_global = nn.Sequential(nn.Linear(50, dim), nn.GELU(), nn.LayerNorm(dim))
@@ -256,9 +274,18 @@ class GlobalBottleneckPath(nn.Module):
                 self.latent_head[-1].bias.copy_(prior)
         else:
             self.decoder = None
-            self.latent_head = None
             self.read_latent = Attention(dim, heads, dropout)
             self.read_prop = Attention(dim, heads, dropout)
+            if b_rich_readout:
+                self.latent_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, num_labels))
+                with torch.no_grad():
+                    self.latent_head[-1].bias.copy_(prior)
+                self.read_latent_norm = nn.LayerNorm(dim, elementwise_affine=False)
+                self.read_prop_norm = nn.LayerNorm(dim, elementwise_affine=False)
+                self.read_gate = nn.Linear(2 * dim, dim)
+                self.read_ff = FeedForward(dim, 2, dropout)
+            else:
+                self.latent_head = None
         self.out_norm = nn.LayerNorm(dim)
         if use_bio_head:
             b_prior = torch.tensor((bio_statistics or statistics)["observed_prior"]).clamp(1e-4, 1.0 - 1e-4).logit()
@@ -321,11 +348,15 @@ class GlobalBottleneckPath(nn.Module):
         chem = batch.get("chemical", clean_aa.new_zeros((bsz, 1)))
         plm_source = batch.get("_path_b_plm", batch["_shared_dual_esm"])
 
+        term_feats = batch.get("_shared_terminal_features")
+        if term_feats is None:
+            term_feats = dual_terminal_features(batch, use_real_caps=self.use_real_caps)
+
         if self.mask_token is not None:
             # Stage 3: clean unscaled fusion followed by learnable [MASK] replacement (zero train/eval norm shift).
             plm = self.plm_proj(plm_source)
             annotated = (self.aa_emb(clean_aa) + self.d_emb(d_tok)
-                         + self.chem_emb(res_chem) + self.term_proj(dual_terminal_features(batch)))
+                         + self.chem_emb(res_chem) + self.term_proj(term_feats))
             residues = plm + torch.sigmoid(self.input_gate(torch.cat([plm, annotated], dim=-1))) * annotated
             if self.training and self.span_mask_prob > 0.0:
                 drop = _sample_span_drop(mask, self.span_mask_prob, exact_rate=True)
@@ -344,7 +375,7 @@ class GlobalBottleneckPath(nn.Module):
                 dual_esm = dual_esm * keep_scale * mask.unsqueeze(-1).float()
             plm = self.plm_proj(dual_esm)
             annotated = (self.aa_emb(aa) + self.d_emb(d_tok)
-                         + self.chem_emb(res_chem) + self.term_proj(dual_terminal_features(batch)))
+                         + self.chem_emb(res_chem) + self.term_proj(term_feats))
             residues = (plm + torch.sigmoid(self.input_gate(torch.cat([plm, annotated], dim=-1))) * annotated) * mask.unsqueeze(-1)
 
         global_chem = masked_mean(self.chem_emb(chem), chem != 0)
@@ -423,12 +454,23 @@ class GlobalBottleneckPath(nn.Module):
 
         ev_lat = self.read_latent(queries, latent, q_mask, latent_mask)
         ev_prop = self.read_prop(queries, prop_tokens, q_mask, prop_mask)
-        pooled = self.out_norm(queries + ev_lat + ev_prop)
+        if self.b_rich_readout:
+            ev_lat_n = self.read_latent_norm(ev_lat)
+            ev_prop_n = self.read_prop_norm(ev_prop)
+            gate = torch.sigmoid(self.read_gate(torch.cat([ev_lat_n, ev_prop_n], dim=-1)))
+            pooled = self.out_norm(self.read_ff(queries + gate * ev_lat_n + (1.0 - gate) * ev_prop_n, q_mask))
+        else:
+            pooled = self.out_norm(queries + ev_lat + ev_prop)
         if self.bio_head is not None:
             bio_out = self.bio_head(pooled)
-            return {"logits": bio_out["obs_logits"], "bio_logits": bio_out["bio_logits"], "latent_vec": latent_vec}
+            out = {"logits": bio_out["obs_logits"], "bio_logits": bio_out["bio_logits"], "latent_vec": latent_vec}
+            if self.latent_head is not None:
+                out["latent_logits"] = self.latent_head(latent_vec)
+            return out
         logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
         out = {"logits": logits, "latent_vec": latent_vec}
+        if self.latent_head is not None:
+            out["latent_logits"] = self.latent_head(latent_vec)
         if self.hier_tree is not None:
             logits, hier_outputs = self.hier_tree(pooled, latent_vec, logits)
             out["logits"] = logits
@@ -439,9 +481,13 @@ class GlobalBottleneckPath(nn.Module):
 class PureAA34Path(nn.Module):
     """Pure sequence AA34+terminal anchor (~2.0M, zero ESM, zero chemistry, zero structure)."""
 
-    def __init__(self, num_labels, statistics, cnn_channels=128, dropout=0.2):
+    def __init__(self, num_labels, statistics, cnn_channels=128, dropout=0.2,
+                 compact=False, chirality_only=False, use_real_caps=False):
         super().__init__()
-        self.cnn = MotifCNN(1, cnn_channels, dropout, chemical_evidence=False, terminal_features=True)
+        self.cnn = MotifCNN(
+            1, cnn_channels, dropout, chemical_evidence=False, terminal_features=True,
+            compact=compact, chirality_only=chirality_only, use_real_caps=use_real_caps,
+        )
         self.classifier = motif_classifier(self.cnn.output_channels, num_labels, dropout)
         prior = torch.tensor(statistics["observed_prior"]).clamp(1e-4, 1.0 - 1e-4).logit()
         with torch.no_grad():
@@ -453,24 +499,40 @@ class PureAA34Path(nn.Module):
 
 
 class StereoCapGate(nn.Module):
-    """Zero-initialized explicit D-amino-acid & terminal-cap residual modulation on 39-class logits."""
+    """Zero-initialized explicit D-AA & experimental modification residual modulation on logits."""
 
-    def __init__(self, num_labels, hidden=32):
+    def __init__(self, num_labels, hidden=32, in_dim=6, context_dim=0):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(6, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, num_labels),
-        )
+        self.context_dim = context_dim
+        if context_dim > 0:
+            self.ctx_proj = nn.Sequential(nn.LayerNorm(context_dim), nn.Linear(context_dim, hidden))
+            self.mod_gate = nn.Sequential(nn.Linear(in_dim, hidden), nn.Sigmoid())
+            self.net = nn.Sequential(
+                nn.Linear(in_dim + hidden, hidden * 2),
+                nn.GELU(),
+                nn.Linear(hidden * 2, num_labels),
+            )
+        else:
+            self.ctx_proj = None
+            self.mod_gate = None
+            self.net = nn.Sequential(
+                nn.Linear(in_dim, hidden),
+                nn.GELU(),
+                nn.Linear(hidden, num_labels),
+            )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
-    def forward(self, features):
+    def forward(self, features, context=None):
+        if self.context_dim > 0:
+            any_mod = (features.abs().sum(dim=-1, keepdim=True) > 0).float()
+            ctx_mod = self.ctx_proj(context) * self.mod_gate(features)
+            return self.net(torch.cat([features, ctx_mod], dim=-1)) * any_mod
         return self.net(features)
 
 
-def extract_stereo_cap_features(batch):
-    """Extract 6D deterministic stereochemical & terminal-cap vector [has_D, D_frac, N_D, C_D, N_ac, C_am]."""
+def extract_stereo_cap_features(batch, use_real_caps=False):
+    """Extract deterministic stereochemical & terminal/PTM modification vector (6D legacy or 8D experimental)."""
     mask = batch["mask"]
     bsz = mask.shape[0]
     valid_len = mask.sum(dim=1).clamp_min(1).float()
@@ -485,6 +547,15 @@ def extract_stereo_cap_features(batch):
     else:
         zeros = mask.new_zeros((bsz,), dtype=torch.float32)
         has_d = d_frac = n_has_d = c_has_d = zeros
+    if use_real_caps:
+        mods = batch.get("real_mod_flags")
+        if mods is not None:
+            mods_f = mods.float()
+            real_n_ac, real_c_am, has_cyclic, has_other = mods_f[:, 0], mods_f[:, 1], mods_f[:, 2], mods_f[:, 3]
+        else:
+            zeros = mask.new_zeros((bsz,), dtype=torch.float32)
+            real_n_ac = real_c_am = has_cyclic = has_other = zeros
+        return torch.stack([has_d, d_frac, n_has_d, c_has_d, real_n_ac, real_c_am, has_cyclic, has_other], dim=-1)
     caps = batch.get("terminal_caps")
     if caps is not None:
         n_ac = caps[:, 0].float()
@@ -515,7 +586,9 @@ class DualPathMFP(nn.Module):
                  clean_span_mask=False, b_use_peptide_esm=True,
                  biophysics_v2=False, use_bio_head=False, bio_statistics=None,
                  use_stereo_gate=False, use_lupi_distill=False,
-                 lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None, use_hier_tree=False):
+                 lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None, use_hier_tree=False,
+                 compact_branches=False, real_stereo_caps=False, b_rich_readout=False,
+                 placeholder_chem_ids=None):
         super().__init__()
         self.statistics = statistics
         self.bio_statistics = bio_statistics
@@ -527,12 +600,16 @@ class DualPathMFP(nn.Module):
         self.fusion_weights = tuple(fusion_weights)
         self.b_use_peptide_esm = b_use_peptide_esm
         self.use_bio_head = use_bio_head
+        self.compact_branches = compact_branches
+        self.real_stereo_caps = real_stereo_caps
+        self.b_rich_readout = b_rich_readout
+        self.placeholder_chem_ids = tuple(int(x) for x in (placeholder_chem_ids or ()))
         self.path_a = TheraSet(
             input_dim=input_dim, num_labels=num_labels, vocab_size=vocab_size, statistics=statistics,
             dim=dim, heads=heads, dropout=dropout, cnn_channels=cnn_channels,
             context_depth=1, property_depth=1, pair_dim=pair_dim, decoder_depth=2,
             peptide_input_dim=peptide_input_dim, label_context=False, prototype_readout=False,
-            terminal_features=True,
+            terminal_features=True, compact=compact_branches, use_real_caps=real_stereo_caps,
         )
         self.path_a_gran = BioGranularityAdapter(dim, statistics["labels"]) if use_bio_head else None
         b_in_dim = orth_input_dim if orth_input_dim > 0 else input_dim
@@ -545,11 +622,19 @@ class DualPathMFP(nn.Module):
             dropout=b_dropout, span_mask_prob=span_mask_prob,
             clean_span_mask=clean_span_mask,
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
-            use_hier_tree=use_hier_tree,
+            use_hier_tree=use_hier_tree, b_rich_readout=b_rich_readout, use_real_caps=real_stereo_caps,
         )
-        self.path_c = PureAA34Path(num_labels, statistics, cnn_channels=cnn_channels, dropout=dropout) if use_aa34_path else None
-        self.stereo_gate_a = StereoCapGate(num_labels) if use_stereo_gate else None
-        self.stereo_gate_b = StereoCapGate(num_labels) if use_stereo_gate else None
+        self.path_c = (
+            PureAA34Path(
+                num_labels, statistics, cnn_channels=cnn_channels, dropout=dropout,
+                compact=compact_branches, chirality_only=real_stereo_caps, use_real_caps=real_stereo_caps,
+            )
+            if use_aa34_path else None
+        )
+        stereo_in = 8 if real_stereo_caps else 6
+        stereo_ctx = dim if real_stereo_caps else 0
+        self.stereo_gate_a = StereoCapGate(num_labels, in_dim=stereo_in, context_dim=stereo_ctx) if use_stereo_gate else None
+        self.stereo_gate_b = StereoCapGate(num_labels, in_dim=stereo_in, context_dim=stereo_ctx) if use_stereo_gate else None
         self.use_lupi_distill = use_lupi_distill
         self.kd_prost_proj = nn.Linear(dim, lupi_prost_dim) if (use_lupi_distill and lupi_prost_dim > 0) else None
         self.kd_prot_proj = nn.Linear(dim, lupi_prot_dim) if (use_lupi_distill and lupi_prot_dim > 0) else None
@@ -582,6 +667,14 @@ class DualPathMFP(nn.Module):
 
     def _prepare_shared(self, batch):
         shared = dict(batch)
+        if self.real_stereo_caps and self.placeholder_chem_ids and "chemical" in shared:
+            chem = shared["chemical"]
+            drop_ph = torch.zeros_like(chem, dtype=torch.bool)
+            for pid in self.placeholder_chem_ids:
+                drop_ph |= (chem == pid)
+            if drop_ph.any():
+                shared["chemical"] = chem.masked_fill(drop_ph, 0)
+        shared["_shared_terminal_features"] = dual_terminal_features(shared, use_real_caps=self.real_stereo_caps)
         mask = batch["mask"].unsqueeze(-1)
         esm = F.layer_norm(batch["esm"].masked_fill(~mask, 0.0), (self.input_dim,))
         pep = None
@@ -617,7 +710,8 @@ class DualPathMFP(nn.Module):
         else:
             shared = self._prepare_shared(batch)
             shared_a = shared_b = shared
-        out_a = self.path_a(shared_a, return_states=self.use_bio_head)
+        need_a_states = self.use_bio_head or (self.stereo_gate_a is not None and self.real_stereo_caps)
+        out_a = self.path_a(shared_a, return_states=need_a_states)
         out_b = self.path_b(shared_b)
         if self.path_a_gran is not None:
             logits_a = self.path_a_gran(out_a["evidence_state"], out_a["global_state"], out_a["logits"])
@@ -625,9 +719,13 @@ class DualPathMFP(nn.Module):
             logits_a = out_a["logits"]
         logits_b = out_b["logits"]
         if self.stereo_gate_a is not None:
-            stereo_feat = extract_stereo_cap_features(shared)
-            logits_a = logits_a + self.stereo_gate_a(stereo_feat)
-            logits_b = logits_b + self.stereo_gate_b(stereo_feat)
+            stereo_feat = extract_stereo_cap_features(shared, use_real_caps=self.real_stereo_caps)
+            if self.real_stereo_caps:
+                logits_a = logits_a + self.stereo_gate_a(stereo_feat, out_a["global_state"])
+                logits_b = logits_b + self.stereo_gate_b(stereo_feat, out_b["latent_vec"])
+            else:
+                logits_a = logits_a + self.stereo_gate_a(stereo_feat)
+                logits_b = logits_b + self.stereo_gate_b(stereo_feat)
         out = {
             "path_a_logits": logits_a,
             "path_b_logits": logits_b,
