@@ -80,3 +80,24 @@ def test_misaligned_predictions_fail_before_reporting(batch):
                         label_names=np.array(data["labels"]))
     with pytest.raises(ValueError, match="rows or labels differ"):
         exporter.summarize(output, Path("fixture"), package=False)
+
+
+def test_mtp15_exports_without_fabricating_mfp_f1(batch):
+    output, leaf, data, _, report = batch
+    mtp = output / "fixture/mtp15"
+    leaf.parents[1].rename(mtp)
+    leaf = mtp / "training" / leaf.name
+    data["labels"] = ["AMP", "ABP", "ACP"]
+    report["task"] = "mtp15"
+    (leaf / "comparison.json").write_text(json.dumps(report), encoding="utf-8")
+    for split in ("val", "test"):
+        path = leaf / f"{split}_predictions.npz"
+        with np.load(path) as z:
+            arrays = {k: z[k] for k in z.files}
+        arrays["label_names"] = np.array(data["labels"])
+        np.savez_compressed(path, **arrays)
+    result = exporter.summarize(output, Path("fixture"), package=False)
+    assert result["completed_trainings"] == 1
+    assert len(result["records"]) == 4
+    assert all("mfp_detection" not in row["metrics"] for row in result["records"])
+    assert all(row["task"] == "mtp15" for row in result["records"])

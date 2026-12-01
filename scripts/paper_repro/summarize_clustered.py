@@ -35,8 +35,8 @@ def summarize(output, data_root, package=True):
     records, tables, data_cache = [], [], {}
     completed = 0
     prediction_paths = set()
-    comparisons = sorted(output.glob("*/major15/training/**/comparison.json"))
-    comparisons += sorted(output.glob("*/fine39/training/**/comparison.json"))
+    comparisons = [path for task in ("major15", "fine39", "mtp15")
+                   for path in sorted(output.glob(f"*/{task}/training/**/comparison.json"))]
     for path in comparisons:
         report = json.loads(path.read_text(encoding="utf-8"))
         if report.get("smoke_test"):
@@ -81,7 +81,7 @@ def summarize(output, data_root, package=True):
                 records.append(record)
                 row = {key: record[key] for key in ("model", "task", "split", "rows", "seed", "best_epoch",
                                                    "selection_suite", "decision_rule", "threshold", "source")}
-                scores = {**metrics, "mfp_detection_f1": metrics["mfp_detection"]["f1"]}
+                scores = {**metrics, "mfp_detection_f1": metrics.get("mfp_detection", {}).get("f1")}
                 row.update({f"{key}_pct": None if scores.get(key) is None else 100 * scores[key] for key in FIELDS})
                 tables.append(row)
         completed += 1
@@ -89,7 +89,7 @@ def summarize(output, data_root, package=True):
               "units": "JSON metrics are fractions; CSV columns ending in _pct are percentages",
               "comparison": "Two decision rules on the SAME selected checkpoint; fixed_0.50 is not a new checkpoint selection",
               "metric_definitions": {"accuracy": "sample Jaccard", "ap": "average precision",
-                                     "mfp_detection_f1": ">=2 independent functional axes; suppress generic antimicrobial when a specific antimicrobial axis is present"},
+                                     "mfp_detection_f1": ">=2 independent functional axes when a projection is defined; otherwise unrecorded, not label-count F1"},
               "prediction_format": {"row_id": "original dataset row ID; row_ids is a compatibility alias",
                                     "probabilities": "unchanged model probabilities; not calibration or EJ-decoded decisions",
                                     "predicted": "if present, the original model decision; new decoders must read probabilities"},
@@ -104,10 +104,12 @@ def summarize(output, data_root, package=True):
     print(f"Completed trainings: {completed}; metric rows: {len(records)}; CSV: {output / 'metrics.csv'}")
     for row in tables:
         if row["split"] == "test":
+            mfp = row["mfp_detection_f1_pct"]
+            mfp_text = "unrecorded" if mfp is None else f"{mfp:.2f}%"
             print(f"{row['task']:7} {row['model']:14} {row['decision_rule']:10} "
                   f"threshold={row['threshold']:.2f} Acc={row['sample_jaccard_pct']:.2f}% "
                   f"MacroAP={row['macro_ap_pct']:.2f}% MicroF1={row['micro_f1_pct']:.2f}% "
-                  f"MFP-F1={row['mfp_detection_f1_pct']:.2f}%")
+                  f"MFP-F1={mfp_text}")
     if package:
         archive = output / "results.zip"
         with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:

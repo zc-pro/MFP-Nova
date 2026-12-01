@@ -79,7 +79,11 @@ printf 'lane\tgpu\tpid\tlog\n' > "$PAPER_OUT/jobs.tsv"
 queues=()
 for ((i=0; i<${#models[@]}; i++)); do
     slot=$i
-    if (( slot >= ${#gpus[@]} )); then slot=$((${#gpus[@]} - 1)); fi
+    if [[ "${PAPER_QUEUE_MODE:-last}" == round_robin ]]; then
+        slot=$((i % ${#gpus[@]}))
+    elif (( slot >= ${#gpus[@]} )); then
+        slot=$((${#gpus[@]} - 1))
+    fi
     queues[$slot]="${queues[$slot]:-} ${models[$i]}"
 done
 for ((i=0; i<${#queues[@]}; i++)); do
