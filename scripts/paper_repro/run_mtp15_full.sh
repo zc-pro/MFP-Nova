@@ -24,9 +24,9 @@ if counts != {'train': 8190, 'val': 1023, 'test': 1024} or len(data.labels) != 1
 print('Full MTP15:', counts, '; labels:', data.labels, flush=True)
 PY
 export PAPER_OUT=${PAPER_FULL_OUT:-"$project/runs/mtp15_five_jaccard_s42_$(date +%Y%m%d_%H%M%S)"}
-export PAPER_TASKS=mtp15 PAPER_SUITE=jaccard PAPER_SEED=42 PAPER_QUEUE_MODE=round_robin
-# Round-robin yields A: iMFP -> AMCL -> TheraPep-AI; B: METFAN -> SA-MTP-single.
-export PAPER_MODELS="iMFP-LG METFAN AMCL SA-MTP-single TheraPep-AI"
+export PAPER_TASKS=mtp15 PAPER_SUITE=jaccard PAPER_SEED=42 PAPER_QUEUE_MODE=last
+# A: iMFP-LG alone; B: METFAN -> SA-MTP-single -> AMCL -> TheraPep-AI.
+export PAPER_MODELS="iMFP-LG METFAN SA-MTP-single AMCL TheraPep-AI"
 # Do not inherit the 2-epoch smoke limit, old feature caches, or supervision weights.
 unset PAPER_EPOCHS PAPER_METFAN_FEATURE_SOURCE PAPER_SA_FEATURE_SOURCE
 bash "$kit/run_clustered_v100.sh" "$@"
