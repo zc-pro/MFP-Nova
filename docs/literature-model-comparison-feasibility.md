@@ -117,7 +117,8 @@ export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
 
 FIRST_BATCH="${BASE}-paper-v2-20261201_011547/runs/paper_v2_traditional5_s42_20261201_014259"
 export PAPER_METFAN_FEATURE_SOURCE="$FIRST_BATCH/METFAN"
-export PAPER_SA_FEATURE_SOURCE="$FIRST_BATCH/SA-MTP-single/major15"
+# 第一批 SA-MTP 本身复用了旧缓存；这里直接指向实际保存 esm2.npy / graphs.npy 的目录。
+export PAPER_SA_FEATURE_SOURCE="$PAPER_ROOT/clustered_runs/traditional5_seed42_20261112_115430/SA-MTP-single/major15"
 export PAPER_OUT="$JAC_CODE/runs/paper_v2_jaccard_s42_$(date +%Y%m%d_%H%M%S)"
 
 nvidia-smi
