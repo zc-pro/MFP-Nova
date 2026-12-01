@@ -123,6 +123,10 @@ def main(argv=None):
                              help="DualPath-MFP: fix antimicrobial__unknown, sym_rank, and LUPI KD unmeasured-subtype blind spots")
             sub.add_argument("--unknown-child-scale", type=float,
                              help="DualPath-MFP: negative/KD weight multiplier on unmeasured __unknown children (default 0.25)")
+            sub.add_argument("--hier-tree-head", action="store_true",
+                             help="DualPath-MFP: enable Path B HybridTreeHead (auto-discovered __ hierarchy; flat fallback)")
+            sub.add_argument("--hier-tree-weight", type=float,
+                             help="DualPath-MFP: HybridTreeHead auxiliary loss weight (default 0.30)")
             sub.add_argument("--esm-tail-layer", type=int,
                              help="DualPath-MFP: enable DualAdapterESMTail LoRA from prefix layer (e.g. 29)")
             sub.add_argument("--esm-lr", type=float,
@@ -550,6 +554,15 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--unknown-child-scale requires --model dualpath_mfp")
                 config.setdefault("loss", {})["unknown_child_scale"] = args.unknown_child_scale
+            if getattr(args, "hier_tree_head", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--hier-tree-head requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_hier_tree"] = True
+                config.setdefault("loss", {}).setdefault("hier_tree", 0.30)
+            if getattr(args, "hier_tree_weight", None) is not None:
+                if args.model != DUALPATH_MFP:
+                    parser.error("--hier-tree-weight requires --model dualpath_mfp")
+                config.setdefault("loss", {})["hier_tree"] = args.hier_tree_weight
             if getattr(args, "esm_tail_layer", None) is not None:
                 if args.model != DUALPATH_MFP:
                     parser.error("--esm-tail-layer requires --model dualpath_mfp")

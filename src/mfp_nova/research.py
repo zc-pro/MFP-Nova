@@ -377,7 +377,7 @@ def epoch_loss_settings(config, epoch):
     ramp = min(1, epoch/max(1, settings.get('aux_warmup_epochs', 5)))
     for key in ('direct', 'branch', 'reconstruction', 'prototype', 'diversity', 'balance', 'factor',
                 'evidence', 'b_latent', 'annotation_set', 'sym_rank', 'rank_weight', 'bio_weight',
-                'lupi_feat', 'lupi_kd'):
+                'lupi_feat', 'lupi_kd', 'hier_tree'):
         if key in loss:
             if key == "branch" and config.get("model_name") == "privilegedbridge" and config["model"].get("stage") == "B":
                 continue  # PB's specified teacher objective uses a fixed 0.2 branch term.
@@ -917,6 +917,13 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
     if family_supervision:
         args["family_statistics"] = source.statistics["function_auxiliary"]
     model = make_model(config["model_name"], args).to(device)
+    if primary and config["model_name"] == DUALPATH_MFP and getattr(model.path_b, "hier_info", None) is not None:
+        info = model.path_b.hier_info
+        status = (
+            f"active ({info['families']} branched families, schema={info['schema']}, am_root={info['am_root']})"
+            if info["families"] > 0 else f"bypassed (flat task, 0 branched families, schema={info['schema']})"
+        )
+        print(f"HybridTreeHead | {status}", flush=True)
     if anchor is not None:
         restore_model_state(model.reference, anchor["model_state"])
         del anchor

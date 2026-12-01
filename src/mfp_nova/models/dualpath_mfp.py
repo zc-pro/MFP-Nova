@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..bio_taxonomy import discover_label_hierarchy
 from ..consistency import bernoulli_rdrop
 from ..pharmafield_probe import BioGranularityAdapter, BioGranularityResidualHead, fine39_bio_supervision_loss
 from ..research_layers import (
@@ -13,6 +14,7 @@ from ..research_layers import (
     observed_label_loss, symmetric_pu_ranking_loss, training_views, unknown_unmeasured_mask,
 )
 from .helixset import LatentFusionBlock, MotifPyramid, SetDecoderBlock
+from .hier_tree import HybridTreeHead
 from .theraset import MotifCNN, TheraSet, dual_terminal_features, motif_classifier, residue_encoding
 
 
@@ -208,11 +210,15 @@ class GlobalBottleneckPath(nn.Module):
     def __init__(self, input_dim, num_labels, vocab_size, statistics, peptide_input_dim=0,
                  dim=256, heads=8, pair_dim=32, seq_depth=2, prop_depth=2, latent_count=24,
                  latent_depth=4, decoder_depth=0, dropout=0.25, span_mask_prob=0.15,
-                 clean_span_mask=False, biophysics_v2=False, use_bio_head=False, bio_statistics=None):
+                 clean_span_mask=False, biophysics_v2=False, use_bio_head=False, bio_statistics=None,
+                 use_hier_tree=False):
         super().__init__()
+        if use_hier_tree and use_bio_head:
+            raise ValueError("use_hier_tree and use_bio_head are mutually exclusive")
         self.span_mask_prob = span_mask_prob
         self.decoder_depth = decoder_depth
         self.use_bio_head = use_bio_head
+        self.use_hier_tree = use_hier_tree
         self.plm_proj = nn.Linear(input_dim + peptide_input_dim, dim)
         self.aa_emb = nn.Embedding(21, dim, padding_idx=0)
         self.d_emb = nn.Embedding(2, dim)
@@ -261,6 +267,17 @@ class GlobalBottleneckPath(nn.Module):
             self.bio_head = None
             self.label_weights = nn.Parameter(torch.randn(num_labels, dim) / math.sqrt(dim))
             self.label_bias = nn.Parameter(prior)
+        self.hier_tree = None
+        self.hier_info = None
+        if use_hier_tree:
+            hierarchy = discover_label_hierarchy(statistics["labels"], statistics)
+            self.hier_info = {
+                "schema": hierarchy["schema"],
+                "families": len(hierarchy["families"]),
+                "am_root": hierarchy["am_root"] is not None,
+            }
+            if hierarchy["families"]:
+                self.hier_tree = HybridTreeHead(dim, hierarchy, dropout=dropout)
 
     def _pair_inputs(self, batch, structural, reliability):
         mask = batch["mask"]
@@ -397,7 +414,12 @@ class GlobalBottleneckPath(nn.Module):
                     "latent_vec": latent_vec,
                 }
             logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
-            return {"logits": logits, "latent_logits": self.latent_head(latent_vec), "latent_vec": latent_vec}
+            out = {"logits": logits, "latent_logits": self.latent_head(latent_vec), "latent_vec": latent_vec}
+            if self.hier_tree is not None:
+                logits, hier_outputs = self.hier_tree(pooled, latent_vec, logits)
+                out["logits"] = logits
+                out["hier_outputs"] = hier_outputs
+            return out
 
         ev_lat = self.read_latent(queries, latent, q_mask, latent_mask)
         ev_prop = self.read_prop(queries, prop_tokens, q_mask, prop_mask)
@@ -406,7 +428,12 @@ class GlobalBottleneckPath(nn.Module):
             bio_out = self.bio_head(pooled)
             return {"logits": bio_out["obs_logits"], "bio_logits": bio_out["bio_logits"], "latent_vec": latent_vec}
         logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
-        return {"logits": logits, "latent_vec": latent_vec}
+        out = {"logits": logits, "latent_vec": latent_vec}
+        if self.hier_tree is not None:
+            logits, hier_outputs = self.hier_tree(pooled, latent_vec, logits)
+            out["logits"] = logits
+            out["hier_outputs"] = hier_outputs
+        return out
 
 
 class PureAA34Path(nn.Module):
@@ -488,7 +515,7 @@ class DualPathMFP(nn.Module):
                  clean_span_mask=False, b_use_peptide_esm=True,
                  biophysics_v2=False, use_bio_head=False, bio_statistics=None,
                  use_stereo_gate=False, use_lupi_distill=False,
-                 lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None):
+                 lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None, use_hier_tree=False):
         super().__init__()
         self.statistics = statistics
         self.bio_statistics = bio_statistics
@@ -518,6 +545,7 @@ class DualPathMFP(nn.Module):
             dropout=b_dropout, span_mask_prob=span_mask_prob,
             clean_span_mask=clean_span_mask,
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
+            use_hier_tree=use_hier_tree,
         )
         self.path_c = PureAA34Path(num_labels, statistics, cnn_channels=cnn_channels, dropout=dropout) if use_aa34_path else None
         self.stereo_gate_a = StereoCapGate(num_labels) if use_stereo_gate else None
@@ -612,6 +640,8 @@ class DualPathMFP(nn.Module):
             out["path_b_bio_logits"] = out_b["bio_logits"]
         if "latent_logits" in out_b:
             out["path_b_latent"] = out_b["latent_logits"]
+        if "hier_outputs" in out_b:
+            out["path_b_hier"] = out_b["hier_outputs"]
         if self.path_c is not None:
             logits_c = self.path_c(shared)["logits"]
             wa, wb, wc = self.fusion_weights
@@ -708,6 +738,8 @@ class DualPathMFP(nn.Module):
                 terms["lupi_kd_b"] = pu_safe_kd_loss(
                     output["path_b_logits"], targets, batch["teacher_probs"], max_soft, cell_weights=kd_weights,
                 )
+        if self.path_b.hier_tree is not None and "path_b_hier" in output:
+            terms["hier_tree"] = self.path_b.hier_tree.compute_loss(output["path_b_hier"], targets)
         return terms
 
     def compute_loss(self, batch, settings, return_output=False):
@@ -742,6 +774,7 @@ class DualPathMFP(nn.Module):
                   + bio_w * terms.get("path_b_bio", 0.0)
                   + settings.get("b_latent", 0.15) * terms.get("b_latent", 0.0)
                   + settings.get("sym_rank", 0.0) * terms.get("sym_rank", 0.0)
+                  + settings.get("hier_tree", 0.30) * terms.get("hier_tree", 0.0)
                   + lupi_feat_w * terms.get("lupi_feat", 0.0)
                   + lupi_kd_w * terms.get("lupi_kd_b", 0.0))
         loss_c = terms.get("path_c_cls", 0.0)

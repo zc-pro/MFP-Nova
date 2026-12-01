@@ -44,6 +44,48 @@ PURE_LEAF_FAMILIES = (
     "thrombolytic",
 )
 
+V1_TO_V2_LABEL_MAP = {
+    "analgesic": "neuropeptide__analgesic",
+    "anti_gram+": "antibacterial__anti_gram+",
+    "anti_gram_": "antibacterial__anti_gram_",
+    "antiangiogenesis": "anticancer__antiangiogenesis",
+    "antibacterial__unknown": "antibacterial__unknown",
+    "antibreastcancer": "anticancer__antibreastcancer",
+    "anticancer__unknown": "anticancer__unknown",
+    "anticervicalcancer": "anticancer__anticervicalcancer",
+    "anticoloncancer": "anticancer__anticoloncancer",
+    "antifungal__unknown": "antifungal",
+    "antihcv": "antiviral__antihcv",
+    "antihiv": "antiviral__antihiv",
+    "antihsv": "antiviral__antihsv",
+    "antihypertensive__unknown": "antihypertensive",
+    "antiinflammatory": "immunoactive__antiinflammatory",
+    "antilungcancer": "anticancer__antilungcancer",
+    "antimicrobial__unknown": "antimicrobial__unknown",
+    "antioxidant__unknown": "antioxidant",
+    "antiparasitic__unknown": "antiparasitic__unknown",
+    "antiplasmodial": "antiparasitic__antiplasmodial",
+    "antiprostatecancer": "anticancer__antiprostatecancer",
+    "antisars": "antiviral__antisars",
+    "antiskincancer": "anticancer__antiskincancer",
+    "antitrypanosomic": "antiparasitic__antitrypanosomic",
+    "antiviral__unknown": "antiviral__unknown",
+    "blood_brain_barrier_penetrating": "drug_delivery__blood_brain_barrier_penetrating",
+    "cell_communication__unknown": "cell_communication__unknown",
+    "cell_penetrating": "drug_delivery__cell_penetrating",
+    "glucose_metabolism": "metabolic_regulatory__glucose_metabolism",
+    "growth_regeneration__unknown": "growth_regeneration__unknown",
+    "growth_regulatory": "growth_regeneration__growth_regulatory",
+    "immunoactive__unknown": "immunoactive__unknown",
+    "lipid_metabolism": "metabolic_regulatory__lipid_metabolism",
+    "metabolic_regulatory__unknown": "metabolic_regulatory__unknown",
+    "neuropeptide__unknown": "neuropeptide__unknown",
+    "opioid": "neuropeptide__opioid",
+    "quorum_sensing": "cell_communication__quorum_sensing",
+    "thrombolytic__unknown": "thrombolytic",
+    "tumor_homing": "drug_delivery__tumor_homing",
+}
+
 ANTIMICROBIAL_BRANCH_AXES = (0, 1, 2, 3)  # antibacterial, antifungal, antiparasitic, antiviral
 ANTIMICROBIAL_GENERIC_AXIS = 4
 
@@ -129,6 +171,65 @@ def unknown_unmeasured_child_matrix(labels):
     for s in spec["am_member_indices"]:
         mat[am_u, s] = True
     return mat
+
+
+def _normalize_hierarchy_names(labels):
+    """Use native '<parent>__<child>' names when present, falling back to v1->v2 fine39 aliases."""
+    names = [str(x) for x in labels]
+    has_v2_subtype = any("__" in n and not n.endswith("__unknown") for n in names)
+    if has_v2_subtype:
+        return names, "v2_prefix"
+    if all(n in V1_TO_V2_LABEL_MAP for n in names):
+        return [V1_TO_V2_LABEL_MAP[n] for n in names], "v1_alias"
+    return names, "flat"
+
+
+def discover_label_hierarchy(labels, statistics=None):
+    """Data-driven tree discovery from '<parent>__<child>' names; returns empty families on flat datasets."""
+    norm_names, schema = _normalize_hierarchy_names(labels)
+    groups = {}
+    for idx, name in enumerate(norm_names):
+        parent, child = name.split("__", 1) if "__" in name else (name, None)
+        groups.setdefault(parent, []).append((idx, child))
+
+    cond = np.asarray(statistics["cond_cooccurrence"], dtype=np.float64) if (statistics and "cond_cooccurrence" in statistics) else None
+    support = np.asarray(statistics["support"], dtype=np.float64) if (statistics and "support" in statistics) else None
+
+    families = []
+    for parent, items in groups.items():
+        unknowns = [idx for idx, child in items if child == "unknown"]
+        subtypes = [idx for idx, child in items if child not in (None, "unknown")]
+        if len(unknowns) != 1 or not subtypes:
+            continue
+        u_idx = unknowns[0]
+        competitive = False
+        if len(subtypes) >= 2 and cond is not None and support is not None:
+            sub_arr = np.asarray(subtypes, dtype=np.int64)
+            sub_co = cond[np.ix_(sub_arr, sub_arr)].copy()
+            np.fill_diagonal(sub_co, 0.0)
+            w = np.maximum(support[sub_arr], 1.0)
+            mean_intra = float((sub_co.sum(axis=1) * w).sum() / w.sum())
+            competitive = mean_intra < 0.20
+        families.append({
+            "parent": parent,
+            "unknown_idx": u_idx,
+            "subtype_indices": subtypes,
+            "members": [u_idx, *subtypes],
+            "competitive": competitive,
+        })
+
+    am_root = None
+    if "antimicrobial__unknown" in norm_names:
+        am_u = norm_names.index("antimicrobial__unknown")
+        am_branches = {"antibacterial", "antifungal", "antiparasitic", "antiviral"}
+        am_cols = [
+            idx for idx, name in enumerate(norm_names)
+            if idx != am_u and ((name.split("__", 1)[0] if "__" in name else name) in am_branches)
+        ]
+        if am_cols:
+            am_root = {"unknown_idx": am_u, "branch_indices": am_cols, "all_indices": [am_u, *am_cols]}
+
+    return {"schema": schema, "families": families, "am_root": am_root}
 
 
 def build_fine39_bio_targets(data_root, include_omitted_parent_positives=True):

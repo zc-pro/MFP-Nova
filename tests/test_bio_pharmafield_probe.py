@@ -535,6 +535,102 @@ def test_direction_2a_unknown_aware_pu_losses_and_v2_equivalence():
     assert abs(k_on.grad[0, idx_gp].item()) < abs(k_off.grad[0, idx_gp].item())
 
 
+def test_direction_2b_generic_hier_tree_discovery_fallback_and_isolation():
+    from mfp_nova.bio_taxonomy import discover_label_hierarchy
+    from mfp_nova.therapep import LABELS as THERAPEP49_LABELS
+
+    # 1) v2 and v1 fine39 produce identical discovered tree & Train-driven competitive regimes.
+    v1 = PeptideData(DATA_ROOT, "fine39")
+    v2 = PeptideData("data/therapeutic_2025_v2", "fine39")
+    stats_v1 = label_statistics(v1.y[v1.indices("train")], v1.clusters[v1.indices("train")], v1.labels)
+    stats_v2 = label_statistics(v2.y[v2.indices("train")], v2.clusters[v2.indices("train")], v2.labels)
+    h1 = discover_label_hierarchy(v1.labels, stats_v1)
+    h2 = discover_label_hierarchy(v2.labels, stats_v2)
+    assert h1["schema"] == "v1_alias" and h2["schema"] == "v2_prefix"
+    assert len(h1["families"]) == 9 and len(h2["families"]) == 9
+    assert h1["families"] == h2["families"]
+    assert h1["am_root"] == h2["am_root"] and h2["am_root"] is not None
+    comp_map = {f["parent"]: f["competitive"] for f in h2["families"]}
+    assert comp_map["antiviral"] is True and comp_map["metabolic_regulatory"] is True
+    assert comp_map["antibacterial"] is False
+
+    # 2) Arbitrary non-fine39 v2-style dataset works with zero hardcoding.
+    custom_labels = ["enzyme__unknown", "enzyme__protease", "enzyme__kinase", "pure_leaf", "binder__unknown", "binder__dna"]
+    y_custom = np.array([
+        [1, 0, 0, 0, 0, 0],
+        [0, 1, 0, 1, 0, 0],
+        [0, 0, 1, 0, 1, 0],
+        [0, 0, 0, 1, 0, 1],
+    ], dtype=np.float32)
+    stats_c = label_statistics(y_custom, np.arange(4), custom_labels)
+    hc = discover_label_hierarchy(custom_labels, stats_c)
+    assert hc["schema"] == "v2_prefix" and hc["am_root"] is None
+    assert [f["parent"] for f in hc["families"]] == ["enzyme", "binder"]
+    assert hc["families"][0]["competitive"] is True
+
+    # 3) Flat datasets (major15, therapep49, therapep48) cleanly bypass HybridTreeHead.
+    m15 = PeptideData("data/therapeutic_2025_v2", "major15")
+    assert discover_label_hierarchy(m15.labels)["families"] == []
+    assert discover_label_hierarchy(THERAPEP49_LABELS)["families"] == []
+    assert discover_label_hierarchy(THERAPEP49_LABELS[:-1])["families"] == []
+
+    stats_m15 = label_statistics(m15.y[:16], np.arange(16), m15.labels)
+    m_flat = DualPathMFP(32, 15, 16, stats_m15, peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+                         b_seq_depth=1, b_prop_depth=1, b_latent_count=4, b_latent_depth=1, b_decoder_depth=0, use_hier_tree=False)
+    m_hier_m15 = DualPathMFP(32, 15, 16, stats_m15, peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+                             b_seq_depth=1, b_prop_depth=1, b_latent_count=4, b_latent_depth=1, b_decoder_depth=0, use_hier_tree=True)
+    assert m_hier_m15.path_b.hier_tree is None
+    assert sum(p.numel() for p in m_flat.parameters()) == sum(p.numel() for p in m_hier_m15.parameters())
+
+    # 4) Fine39 v2 DualPathMFP with use_hier_tree=True: end-to-end forward/backward, empty-mask safety & Path A isolation.
+    rng = np.random.default_rng(77)
+    y_sub = (rng.random((16, 39)) < 0.12).astype(np.float32)
+    y_sub[:, 0] = 1.0
+    stats_sub = label_statistics(y_sub, np.arange(16), v2.labels)
+    model = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats_sub,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=1, b_prop_depth=1, b_latent_count=6, b_latent_depth=1, b_decoder_depth=0,
+        use_aa34_path=True, full_branch_rdrop=True, clean_span_mask=True,
+        use_stereo_gate=True, use_lupi_distill=True, lupi_prost_dim=48, lupi_prot_dim=40,
+        use_hier_tree=True,
+    )
+    assert model.path_b.hier_tree is not None and len(model.path_b.hier_tree.families) == 9
+    s1 = _make_sample(10, seed=1)
+    s2 = _make_sample(14, seed=2)
+    for s in (s1, s2):
+        s["y"] = torch.zeros(39)  # Test empty active/spec masks with zero NaN
+        s["teacher_probs"] = torch.rand(39)
+        s["teacher_latent_prost"] = torch.randn(48)
+        s["teacher_latent_prot"] = torch.randn(40)
+    s1["y"][v2.labels.index("antibacterial__anti_gram+")] = 1.0
+    batch = collate_multimodal([s1, s2])
+
+    model.train()
+    loss, terms, out = model.compute_loss(
+        batch,
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "modality_dropout": 0.0, "rdrop": 0.1, "sym_rank": 0.04, "hier_tree": 0.30,
+         "lupi_feat": 0.25, "lupi_kd": 0.20, "unknown_aware_pu": True},
+        return_output=True,
+    )
+    assert "hier_tree" in terms and torch.isfinite(loss)
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.path_b.hier_tree.parameters())
+
+    model.zero_grad()
+    out_iso = model(batch)
+    t_iso = model.path_b.hier_tree.compute_loss(out_iso["path_b_hier"], batch["y"])
+    t_iso.backward()
+    assert all((p.grad is None or p.grad.abs().sum() == 0) for p in model.path_a.parameters())
+
+    model.eval()
+    with torch.no_grad():
+        ev = model(collate_multimodal([_make_sample(10, seed=3), _make_sample(14, seed=4)]))
+    assert ev["logits"].shape == (2, 39) and torch.isfinite(ev["logits"]).all()
+
+
+
 
 
 
