@@ -279,7 +279,11 @@ class MultimodalData:
             statistics["labels"]["geometry_positive_clusters"] = geometry_clusters
             statistics["labels"]["geometry_prototype_counts"] = [min(4, max(1, n//100)) if n else 0 for n in geometry_clusters]
         if statistics["labels"]["labels"] != self.data.labels:
-            raise ValueError("Checkpoint label order differs from data")
+            from .bio_taxonomy import V1_TO_V2_LABEL_MAP
+            if ([V1_TO_V2_LABEL_MAP.get(x, x) for x in statistics["labels"]["labels"]]
+                    != [V1_TO_V2_LABEL_MAP.get(x, x) for x in self.data.labels]):
+                raise ValueError("Checkpoint label order differs from data")
+            statistics = {**statistics, "labels": {**statistics["labels"], "labels": list(self.data.labels)}}
         self.statistics = statistics
 
     def read_chemistry(self):
