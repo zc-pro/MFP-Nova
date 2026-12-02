@@ -51,6 +51,10 @@ def summarize(output, data_root, package=True):
             predictions = path.parent / f"{split}_predictions.npz"
             arrays[split] = prediction_arrays(predictions)
             values = arrays[split]
+            scores = values["probabilities"]
+            if (scores.shape != values["targets"].shape or not np.isfinite(scores).all()
+                    or not ((scores >= 0) & (scores <= 1)).all()):
+                raise ValueError(f"Invalid probability array: {predictions}")
             selected = np.flatnonzero(data["splits"] == split)
             if (not np.array_equal(values["row_id"], data["rows"][selected])
                     or not np.array_equal(values["label_names"], data["labels"])
