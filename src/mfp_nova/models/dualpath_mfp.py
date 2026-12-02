@@ -349,7 +349,7 @@ class GlobalBottleneckPath(nn.Module):
         plm_source = batch.get("_path_b_plm", batch["_shared_dual_esm"])
 
         term_feats = batch.get("_shared_terminal_features")
-        if term_feats is None:
+        if term_feats is None or bool(batch.get("_shared_terminal_is_real", False)) != self.use_real_caps:
             term_feats = dual_terminal_features(batch, use_real_caps=self.use_real_caps)
 
         if self.mask_token is not None:
@@ -588,8 +588,11 @@ class DualPathMFP(nn.Module):
                  use_stereo_gate=False, use_lupi_distill=False,
                  lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None, use_hier_tree=False,
                  compact_branches=False, real_stereo_caps=False, b_rich_readout=False,
-                 placeholder_chem_ids=None):
+                 placeholder_chem_ids=None, stereo_caps_scope="all",
+                 stereo_gate_context=True, drop_chem_placeholders=True):
         super().__init__()
+        if stereo_caps_scope not in ("all", "ac"):
+            raise ValueError(f"Unsupported stereo_caps_scope '{stereo_caps_scope}'; expected 'all' or 'ac'")
         self.statistics = statistics
         self.bio_statistics = bio_statistics
         self.input_dim = input_dim
@@ -602,6 +605,11 @@ class DualPathMFP(nn.Module):
         self.use_bio_head = use_bio_head
         self.compact_branches = compact_branches
         self.real_stereo_caps = real_stereo_caps
+        self.stereo_caps_scope = stereo_caps_scope
+        self.stereo_gate_context = stereo_gate_context
+        self.drop_chem_placeholders = drop_chem_placeholders
+        real_b = bool(real_stereo_caps and stereo_caps_scope == "all")
+        self.real_stereo_caps_b = real_b
         self.b_rich_readout = b_rich_readout
         self.placeholder_chem_ids = tuple(int(x) for x in (placeholder_chem_ids or ()))
         self.path_a = TheraSet(
@@ -622,7 +630,7 @@ class DualPathMFP(nn.Module):
             dropout=b_dropout, span_mask_prob=span_mask_prob,
             clean_span_mask=clean_span_mask,
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
-            use_hier_tree=use_hier_tree, b_rich_readout=b_rich_readout, use_real_caps=real_stereo_caps,
+            use_hier_tree=use_hier_tree, b_rich_readout=b_rich_readout, use_real_caps=real_b,
         )
         self.path_c = (
             PureAA34Path(
@@ -631,10 +639,12 @@ class DualPathMFP(nn.Module):
             )
             if use_aa34_path else None
         )
-        stereo_in = 8 if real_stereo_caps else 6
-        stereo_ctx = dim if real_stereo_caps else 0
-        self.stereo_gate_a = StereoCapGate(num_labels, in_dim=stereo_in, context_dim=stereo_ctx) if use_stereo_gate else None
-        self.stereo_gate_b = StereoCapGate(num_labels, in_dim=stereo_in, context_dim=stereo_ctx) if use_stereo_gate else None
+        stereo_in_a = 8 if real_stereo_caps else 6
+        stereo_ctx_a = dim if (real_stereo_caps and stereo_gate_context) else 0
+        stereo_in_b = 8 if real_b else 6
+        stereo_ctx_b = dim if (real_b and stereo_gate_context) else 0
+        self.stereo_gate_a = StereoCapGate(num_labels, in_dim=stereo_in_a, context_dim=stereo_ctx_a) if use_stereo_gate else None
+        self.stereo_gate_b = StereoCapGate(num_labels, in_dim=stereo_in_b, context_dim=stereo_ctx_b) if use_stereo_gate else None
         self.use_lupi_distill = use_lupi_distill
         self.kd_prost_proj = nn.Linear(dim, lupi_prost_dim) if (use_lupi_distill and lupi_prost_dim > 0) else None
         self.kd_prot_proj = nn.Linear(dim, lupi_prot_dim) if (use_lupi_distill and lupi_prot_dim > 0) else None
@@ -667,7 +677,7 @@ class DualPathMFP(nn.Module):
 
     def _prepare_shared(self, batch):
         shared = dict(batch)
-        if self.real_stereo_caps and self.placeholder_chem_ids and "chemical" in shared:
+        if self.real_stereo_caps and self.drop_chem_placeholders and self.placeholder_chem_ids and "chemical" in shared:
             chem = shared["chemical"]
             drop_ph = torch.zeros_like(chem, dtype=torch.bool)
             for pid in self.placeholder_chem_ids:
@@ -675,6 +685,7 @@ class DualPathMFP(nn.Module):
             if drop_ph.any():
                 shared["chemical"] = chem.masked_fill(drop_ph, 0)
         shared["_shared_terminal_features"] = dual_terminal_features(shared, use_real_caps=self.real_stereo_caps)
+        shared["_shared_terminal_is_real"] = self.real_stereo_caps
         mask = batch["mask"].unsqueeze(-1)
         esm = F.layer_norm(batch["esm"].masked_fill(~mask, 0.0), (self.input_dim,))
         pep = None
@@ -710,7 +721,9 @@ class DualPathMFP(nn.Module):
         else:
             shared = self._prepare_shared(batch)
             shared_a = shared_b = shared
-        need_a_states = self.use_bio_head or (self.stereo_gate_a is not None and self.real_stereo_caps)
+        need_a_states = self.use_bio_head or (
+            self.stereo_gate_a is not None and self.real_stereo_caps and self.stereo_gate_context
+        )
         out_a = self.path_a(shared_a, return_states=need_a_states)
         out_b = self.path_b(shared_b)
         if self.path_a_gran is not None:
@@ -719,13 +732,19 @@ class DualPathMFP(nn.Module):
             logits_a = out_a["logits"]
         logits_b = out_b["logits"]
         if self.stereo_gate_a is not None:
-            stereo_feat = extract_stereo_cap_features(shared, use_real_caps=self.real_stereo_caps)
-            if self.real_stereo_caps:
-                logits_a = logits_a + self.stereo_gate_a(stereo_feat, out_a["global_state"])
-                logits_b = logits_b + self.stereo_gate_b(stereo_feat, out_b["latent_vec"])
+            feat_a = extract_stereo_cap_features(shared, use_real_caps=self.real_stereo_caps)
+            if self.real_stereo_caps and self.stereo_gate_context:
+                logits_a = logits_a + self.stereo_gate_a(feat_a, out_a["global_state"])
             else:
-                logits_a = logits_a + self.stereo_gate_a(stereo_feat)
-                logits_b = logits_b + self.stereo_gate_b(stereo_feat)
+                logits_a = logits_a + self.stereo_gate_a(feat_a)
+            feat_b = (
+                feat_a if self.real_stereo_caps_b == self.real_stereo_caps
+                else extract_stereo_cap_features(shared, use_real_caps=self.real_stereo_caps_b)
+            )
+            if self.real_stereo_caps_b and self.stereo_gate_context:
+                logits_b = logits_b + self.stereo_gate_b(feat_b, out_b["latent_vec"])
+            else:
+                logits_b = logits_b + self.stereo_gate_b(feat_b)
         out = {
             "path_a_logits": logits_a,
             "path_b_logits": logits_b,

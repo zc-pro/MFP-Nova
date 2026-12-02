@@ -763,6 +763,44 @@ def test_step_b1_plus_optimizations():
         for sm in silent_mods:
             assert all(p.grad is None or p.grad.abs().sum() == 0 for p in sm.parameters())
 
+    # 4) Selective Arm E (stereo_caps_scope='ac', keep placeholders) & Arm F (no 256D context, keep placeholders)
+    m_e = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=1, b_prop_depth=1, b_latent_count=6, b_latent_depth=1, b_decoder_depth=0,
+        use_aa34_path=True, full_branch_rdrop=True, clean_span_mask=True,
+        use_stereo_gate=True, compact_branches=True, real_stereo_caps=True,
+        placeholder_chem_ids=[2, 3], stereo_caps_scope="ac",
+        stereo_gate_context=True, drop_chem_placeholders=False,
+    )
+    assert m_e.path_a.cnn.use_real_caps is True and m_e.path_c.cnn.use_real_caps is True and m_e.path_b.use_real_caps is False
+    assert m_e.stereo_gate_a.net[0].in_features == 8 + 32 and m_e.stereo_gate_b.net[0].in_features == 6
+    assert m_e.stereo_gate_b.context_dim == 0
+    sh_e = m_e._prepare_shared(batch)
+    assert torch.equal(sh_e["chemical"], batch["chemical"])  # placeholders retained
+    loss_e, _, _ = m_e.compute_loss(
+        batch,
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "modality_dropout": 0.0, "rdrop": 0.1, "sym_rank": 0.04},
+        return_output=True,
+    )
+    assert torch.isfinite(loss_e)
+    loss_e.backward()
+    assert m_e.path_b.term_proj.weight.grad is not None and torch.isfinite(m_e.path_b.term_proj.weight.grad).all()
+
+    m_f = DualPathMFP(
+        input_dim=32, num_labels=39, vocab_size=16, statistics=stats,
+        peptide_input_dim=16, dim=64, heads=4, cnn_channels=16, pair_dim=16,
+        b_seq_depth=1, b_prop_depth=1, b_latent_count=6, b_latent_depth=1, b_decoder_depth=0,
+        use_aa34_path=True, full_branch_rdrop=True, clean_span_mask=True,
+        use_stereo_gate=True, compact_branches=True, real_stereo_caps=True,
+        placeholder_chem_ids=[2, 3], stereo_caps_scope="all",
+        stereo_gate_context=False, drop_chem_placeholders=False,
+    )
+    assert m_f.path_b.use_real_caps is True and m_f.stereo_gate_a.context_dim == 0 and m_f.stereo_gate_b.context_dim == 0
+    assert m_f.stereo_gate_a.net[0].in_features == 8 and m_f.stereo_gate_b.net[0].in_features == 8
+    assert torch.isfinite(m_f(batch)["logits"]).all()
+
 
 
 

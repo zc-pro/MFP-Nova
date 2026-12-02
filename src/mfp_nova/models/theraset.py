@@ -109,7 +109,7 @@ class MotifCNN(nn.Module):
             x = x + self.d(batch["d"])
         if self.terminal_proj is not None:
             term = batch.get("_shared_terminal_features")
-            if term is None:
+            if term is None or bool(batch.get("_shared_terminal_is_real", False)) != self.use_real_caps:
                 term = dual_terminal_features(batch, use_real_caps=self.use_real_caps)
             x = x + self.terminal_proj(term)
         return x.masked_fill(~batch["mask"][..., None], 0)

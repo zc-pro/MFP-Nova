@@ -131,6 +131,12 @@ def main(argv=None):
                              help="DualPath-MFP: prune Path A unused prototype/factor slots and Path C dead embeddings")
             sub.add_argument("--real-stereo-caps", action="store_true",
                              help="DualPath-MFP: separate real experimental N/C/PTM mods from HELM [ac]/[am], condition StereoCapGate on sequence state, and add D-AA chirality to Path C")
+            sub.add_argument("--stereo-caps-scope", choices=("all", "ac"),
+                             help="DualPath-MFP: apply --real-stereo-caps to all branches ('all', default) or only Path A+C ('ac', leaving Path B native)")
+            sub.add_argument("--no-stereo-gate-context", action="store_true",
+                             help="DualPath-MFP: disable 256D sequence context inside real StereoCapGate (pure 8D MLP without late shortcut)")
+            sub.add_argument("--keep-chem-placeholders", action="store_true",
+                             help="DualPath-MFP: retain [ac]/[am] tokens in global_chem when --real-stereo-caps is enabled")
             sub.add_argument("--b-rich-readout", action="store_true",
                              help="DualPath-MFP: Path B gated FFN readout, training-only b_latent head (decoder_depth=0), and amphipathic moment token")
             sub.add_argument("--esm-tail-layer", type=int,
@@ -577,6 +583,18 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--real-stereo-caps requires --model dualpath_mfp")
                 config.setdefault("model", {})["real_stereo_caps"] = True
+            if getattr(args, "stereo_caps_scope", None) is not None:
+                if args.model != DUALPATH_MFP:
+                    parser.error("--stereo-caps-scope requires --model dualpath_mfp")
+                config.setdefault("model", {})["stereo_caps_scope"] = args.stereo_caps_scope
+            if getattr(args, "no_stereo_gate_context", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--no-stereo-gate-context requires --model dualpath_mfp")
+                config.setdefault("model", {})["stereo_gate_context"] = False
+            if getattr(args, "keep_chem_placeholders", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--keep-chem-placeholders requires --model dualpath_mfp")
+                config.setdefault("model", {})["drop_chem_placeholders"] = False
             if getattr(args, "b_rich_readout", False):
                 if args.model != DUALPATH_MFP:
                     parser.error("--b-rich-readout requires --model dualpath_mfp")
