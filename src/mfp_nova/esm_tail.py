@@ -4,6 +4,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint_fn
 
 
 class LoRALinear(nn.Module):
@@ -30,7 +31,7 @@ class ESMTail(nn.Module):
     from the pinned pretrained revision when opening a compact checkpoint.
     """
 
-    def __init__(self, name, revision, representation_layer=29, rank=8, alpha=16, dropout=.05):
+    def __init__(self, name, revision, representation_layer=29, rank=8, alpha=16, dropout=.05, grad_checkpoint=False):
         super().__init__()
         from transformers import AutoModel
 
@@ -39,6 +40,7 @@ class ESMTail(nn.Module):
         if not 0 < representation_layer < model.config.num_hidden_layers:
             raise ValueError("ESM prefix layer must leave at least one trainable tail layer")
         model.requires_grad_(False)
+        self.grad_checkpoint = bool(grad_checkpoint)
         self.layers = nn.ModuleList(list(model.encoder.layer)[representation_layer:])
         self.final_norm = model.encoder.emb_layer_norm_after
         for layer in self.layers:
@@ -66,7 +68,13 @@ class ESMTail(nn.Module):
             if (torch.is_grad_enabled() and rotary is not None and rotary._cos_cached is not None
                     and rotary._cos_cached.is_inference()):
                 rotary._seq_len_cached = None
-            output = layer(hidden, attention_mask=attention_mask, head_mask=None, output_attentions=False)
+            if self.training and getattr(self, "grad_checkpoint", False) and torch.is_grad_enabled():
+                output = grad_checkpoint_fn(
+                    lambda h, _layer=layer: _layer(h, attention_mask=attention_mask, head_mask=None, output_attentions=False),
+                    hidden, use_reentrant=False,
+                )
+            else:
+                output = layer(hidden, attention_mask=attention_mask, head_mask=None, output_attentions=False)
             # Transformers 4.44 returns a tuple; newer ESM layers return a tensor.
             hidden = output[0] if isinstance(output, tuple) else output
         return self.final_norm(hidden)[:, 1:length + 1] * mask[..., None]
@@ -100,7 +108,7 @@ class DualAdapterLoRALinear(nn.Module):
 class DualAdapterESMTail(ESMTail):
     """Shared frozen ESM tail layers with strictly gradient-isolated branch-A and branch-B LoRA adapters."""
 
-    def __init__(self, name, revision, representation_layer=29, rank=8, alpha=16, dropout=.05):
+    def __init__(self, name, revision, representation_layer=29, rank=8, alpha=16, dropout=.05, grad_checkpoint=False):
         nn.Module.__init__(self)
         from transformers import AutoModel
 
@@ -109,6 +117,7 @@ class DualAdapterESMTail(ESMTail):
         if not 0 < representation_layer < model.config.num_hidden_layers:
             raise ValueError("ESM prefix layer must leave at least one trainable tail layer")
         model.requires_grad_(False)
+        self.grad_checkpoint = bool(grad_checkpoint)
         self.layers = nn.ModuleList(list(model.encoder.layer)[representation_layer:])
         self.final_norm = model.encoder.emb_layer_norm_after
         self._adapters = []

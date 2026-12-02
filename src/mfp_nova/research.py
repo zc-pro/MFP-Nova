@@ -569,6 +569,11 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
     ranker = config["model_name"] == HH_V15_RANKER
     initial = None
     initialize = settings.get("initialize_from")
+    dualpath_warmstart = checkpoint is None and config["model_name"] == DUALPATH_MFP and initialize
+    if dualpath_warmstart:
+        initial = torch.load(initialize, map_location="cpu", weights_only=True)
+        if initial["model_name"] != DUALPATH_MFP or initial["track"] != config["data"]["track"]:
+            raise ValueError("DualPath-MFP warm-start requires a DualPath-MFP checkpoint for the same task")
     helix_recovery = checkpoint is None and config["model_name"] == "helixset" and initialize
     if helix_recovery:
         initial = torch.load(initialize, map_location="cpu", weights_only=True)
@@ -931,12 +936,24 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
         restore_model_state(model.reference, anchor["model_state"])
         del anchor
     if initial is not None and not pb:
-        if helix_recovery:
-            if list(initial["labels"]) != list(source.data.labels):
-                raise ValueError("HelixSet initialization labels differ from Fine39")
-            initial["model_state"] = {name: value for name, value in initial["model_state"].items()
-                                      if not name.startswith("decoder.2.")}
-        restore_model_state(model.backbone if hh_model or hh_v16 else model, initial["model_state"])
+        if dualpath_warmstart:
+            if len(initial["labels"]) != len(source.data.labels):
+                raise ValueError("DualPath-MFP warm-start label count mismatch")
+            result = model.load_state_dict(initial["model_state"], strict=False)
+            allowed_new = ("esm_tail.", "path_b.neg_", "path_b.pair_topo.", "b_supcon_proj.")
+            bad_missing = [k for k in result.missing_keys
+                           if k not in frozen_tail_keys(model) and not k.startswith(allowed_new)]
+            if bad_missing or result.unexpected_keys:
+                raise RuntimeError(f"DualPath-MFP warm-start mismatch: missing={bad_missing}, unexpected={result.unexpected_keys}")
+            if primary:
+                print(f"DualPath-MFP warm-start loaded ({len(result.missing_keys)} new/frozen keys initialized)", flush=True)
+        else:
+            if helix_recovery:
+                if list(initial["labels"]) != list(source.data.labels):
+                    raise ValueError("HelixSet initialization labels differ from Fine39")
+                initial["model_state"] = {name: value for name, value in initial["model_state"].items()
+                                          if not name.startswith("decoder.2.")}
+            restore_model_state(model.backbone if hh_model or hh_v16 else model, initial["model_state"])
         del initial
     elif initial is not None:
         previous = make_model("privilegedbridge", initial["model_args"]).to(device)

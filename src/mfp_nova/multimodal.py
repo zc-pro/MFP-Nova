@@ -372,6 +372,8 @@ class MultimodalData:
                 length = len(sample["aa"])
                 sample.update(self.chemical_inputs(i, length))
                 sample["d"] = torch.from_numpy((self.data.d_mask[i, :length] & (sample["aa"].numpy() != 6)).astype(np.int64))
+            if hasattr(self.data, "clusters"):
+                sample["cluster_id"] = torch.tensor(int(self.data.clusters[i]), dtype=torch.long)
             return sample
         if self.data.track in THERAPEP_TRACKS:
             from .therapep import sequence_sample
@@ -417,7 +419,8 @@ class MultimodalData:
                 "phys_mask": torch.from_numpy(phys_mask), "quality": torch.from_numpy(quality),
                 "struct_global": torch.from_numpy(struct_global), "struct_global_mask": torch.from_numpy(struct_global_mask),
                 "confidence_known": torch.from_numpy(known),
-                "y": torch.from_numpy(self.data.y[i].astype(np.float32)), "row_id": torch.tensor(int(self.data.rows[i]))}
+                "y": torch.from_numpy(self.data.y[i].astype(np.float32)), "row_id": torch.tensor(int(self.data.rows[i])),
+                "cluster_id": torch.tensor(int(self.data.clusters[i]), dtype=torch.long)}
 
     def groups(self, indices, targets):
         if self.data.track in THERAPEP_TRACKS:

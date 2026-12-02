@@ -224,7 +224,8 @@ class GlobalBottleneckPath(nn.Module):
                  dim=256, heads=8, pair_dim=32, seq_depth=2, prop_depth=2, latent_count=24,
                  latent_depth=4, decoder_depth=0, dropout=0.25, span_mask_prob=0.15,
                  clean_span_mask=False, biophysics_v2=False, use_bio_head=False, bio_statistics=None,
-                 use_hier_tree=False, b_rich_readout=False, use_real_caps=False):
+                 use_hier_tree=False, b_rich_readout=False, use_real_caps=False,
+                 use_dual_queries=False, use_topo_bias=False):
         super().__init__()
         if use_hier_tree and use_bio_head:
             raise ValueError("use_hier_tree and use_bio_head are mutually exclusive")
@@ -234,6 +235,8 @@ class GlobalBottleneckPath(nn.Module):
         self.use_hier_tree = use_hier_tree
         self.b_rich_readout = b_rich_readout
         self.use_real_caps = use_real_caps
+        self.use_dual_queries = use_dual_queries
+        self.use_topo_bias = use_topo_bias
         self.plm_proj = nn.Linear(input_dim + peptide_input_dim, dim)
         self.aa_emb = nn.Embedding(21, dim, padding_idx=0)
         self.d_emb = nn.Embedding(2, dim)
@@ -254,6 +257,12 @@ class GlobalBottleneckPath(nn.Module):
 
         self.pair_sep = nn.Linear(2, pair_dim)
         self.pair_geom = nn.Sequential(nn.Linear(22, pair_dim), nn.LayerNorm(pair_dim))
+        if use_topo_bias:
+            self.pair_topo = nn.Linear(3, pair_dim)
+            nn.init.zeros_(self.pair_topo.weight)
+            nn.init.zeros_(self.pair_topo.bias)
+        else:
+            self.pair_topo = None
         self.seq_blocks = nn.ModuleList([
             PairBiasedSequenceBlock(dim, pair_dim, heads, dropout) for _ in range(seq_depth)
         ])
@@ -294,6 +303,16 @@ class GlobalBottleneckPath(nn.Module):
             self.bio_head = None
             self.label_weights = nn.Parameter(torch.randn(num_labels, dim) / math.sqrt(dim))
             self.label_bias = nn.Parameter(prior)
+        if use_dual_queries:
+            self.neg_label_queries = nn.Parameter(torch.randn(num_labels, dim) * 0.02)
+            self.neg_label_weights = nn.Parameter(torch.randn(num_labels, dim) / math.sqrt(dim))
+            self.neg_label_bias = nn.Parameter(torch.zeros(num_labels))
+            self.neg_scale = nn.Parameter(torch.zeros(num_labels))
+        else:
+            self.neg_label_queries = None
+            self.neg_label_weights = None
+            self.neg_label_bias = None
+            self.neg_scale = None
         self.hier_tree = None
         self.hier_info = None
         if use_hier_tree:
@@ -313,6 +332,29 @@ class GlobalBottleneckPath(nn.Module):
         sep = (pos[:, None] - pos[None, :]) / 74.0
         valid = mask[:, :, None] & mask[:, None, :]
         seq_pairs = self.pair_sep(torch.stack([sep, sep.abs()], dim=-1)).unsqueeze(0) * valid.unsqueeze(-1)
+        if self.pair_topo is not None:
+            aa = batch["aa"]
+            eye = torch.eye(width, dtype=torch.bool, device=mask.device).unsqueeze(0)
+            cyc = seq_pairs.new_zeros((bsz, width, width))
+            mods = batch.get("real_mod_flags")
+            if mods is not None:
+                has_cyc = mods[:, 2].bool()
+                last = (mask.sum(dim=1) - 1).clamp_min(0)
+                ok = has_cyc & (last > 0)
+                if ok.any():
+                    idx = torch.nonzero(ok, as_tuple=False).squeeze(-1)
+                    cyc[idx, 0, last[idx]] = 1.0
+                    cyc[idx, last[idx], 0] = 1.0
+            is_cys = (aa == 2) & mask
+            cys_pair = (is_cys[:, :, None] & is_cys[:, None, :] & ((pos[:, None] - pos[None, :]).abs() >= 2.0).unsqueeze(0)).float()
+            res_chem = batch.get("residue_chem")
+            if res_chem is not None:
+                has_rc = (res_chem > 0) & mask
+                rc_pair = (has_rc[:, :, None] & has_rc[:, None, :] & ~eye).float()
+            else:
+                rc_pair = seq_pairs.new_zeros((bsz, width, width))
+            topo = torch.stack([cyc, cys_pair, rc_pair], dim=-1)
+            seq_pairs = seq_pairs + self.pair_topo(topo) * valid.unsqueeze(-1)
 
         observed = structural[:, :, None] & structural[:, None, :]
         observed = observed & ~torch.eye(width, dtype=torch.bool, device=mask.device).unsqueeze(0)
@@ -445,6 +487,17 @@ class GlobalBottleneckPath(nn.Module):
                     "latent_vec": latent_vec,
                 }
             logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
+            if self.neg_label_queries is not None:
+                neg_q = self.neg_label_queries.unsqueeze(0).expand(bsz, -1, -1)
+                for dec in self.decoder:
+                    neg_q, _ = dec(
+                        neg_q, q_mask, latent, latent_mask, memories, masks, geom_rel,
+                        residues, seq_pairs, mask, geom_pairs, pair_quality, motif_weights,
+                        label_context=False, pair_readout=False, fine_evidence=True, pair_interactions=False,
+                    )
+                neg_pooled = self.out_norm(neg_q)
+                neg_logits = (neg_pooled * self.neg_label_weights.unsqueeze(0)).sum(dim=-1) + self.neg_label_bias
+                logits = logits - self.neg_scale.unsqueeze(0) * F.softplus(neg_logits)
             out = {"logits": logits, "latent_logits": self.latent_head(latent_vec), "latent_vec": latent_vec}
             if self.hier_tree is not None:
                 logits, hier_outputs = self.hier_tree(pooled, latent_vec, logits)
@@ -468,6 +521,19 @@ class GlobalBottleneckPath(nn.Module):
                 out["latent_logits"] = self.latent_head(latent_vec)
             return out
         logits = (pooled * self.label_weights.unsqueeze(0)).sum(dim=-1) + self.label_bias
+        if self.neg_label_queries is not None:
+            neg_q = self.neg_label_queries.unsqueeze(0).expand(bsz, -1, -1)
+            neg_lat = self.read_latent(neg_q, latent, q_mask, latent_mask)
+            neg_prop = self.read_prop(neg_q, prop_tokens, q_mask, prop_mask)
+            if self.b_rich_readout:
+                nl_n = self.read_latent_norm(neg_lat)
+                np_n = self.read_prop_norm(neg_prop)
+                ng = torch.sigmoid(self.read_gate(torch.cat([nl_n, np_n], dim=-1)))
+                neg_pooled = self.out_norm(self.read_ff(neg_q + ng * nl_n + (1.0 - ng) * np_n, q_mask))
+            else:
+                neg_pooled = self.out_norm(neg_q + neg_lat + neg_prop)
+            neg_logits = (neg_pooled * self.neg_label_weights.unsqueeze(0)).sum(dim=-1) + self.neg_label_bias
+            logits = logits - self.neg_scale.unsqueeze(0) * F.softplus(neg_logits)
         out = {"logits": logits, "latent_vec": latent_vec}
         if self.latent_head is not None:
             out["latent_logits"] = self.latent_head(latent_vec)
@@ -575,6 +641,33 @@ def pu_safe_kd_loss(logits, targets, teacher_probs, max_unlabeled_soft=0.85, cel
     return (bce * unlabeled).sum() / unlabeled.sum().clamp_min(1.0)
 
 
+def cluster_masked_mulsupcon_loss(z, targets, cluster_ids=None, temp=0.15):
+    """Cross-cluster Jaccard-weighted multi-label supervised contrastive loss on normalized embeddings."""
+    z = F.normalize(z.float(), dim=-1)
+    bsz = z.shape[0]
+    if bsz < 2:
+        return z.sum() * 0.0
+    y = (targets.float() > 0.5).float()
+    inter = y @ y.t()
+    sums = y.sum(dim=1, keepdim=True)
+    union = (sums + sums.t() - inter).clamp_min(1.0)
+    w = inter / union
+    eye = torch.eye(bsz, dtype=torch.bool, device=z.device)
+    valid = ~eye
+    if cluster_ids is not None:
+        cid = cluster_ids.to(z.device)
+        valid = valid & (cid[:, None] != cid[None, :])
+    w = w * valid.float()
+    row_has_pos = w.sum(dim=1) > 1e-6
+    if not row_has_pos.any():
+        return z.sum() * 0.0
+    sim = (z @ z.t()) / float(temp)
+    sim = sim.masked_fill(~valid, -1e4)
+    log_prob = sim - torch.logsumexp(sim, dim=1, keepdim=True)
+    loss_per_row = -(w * log_prob).sum(dim=1) / w.sum(dim=1).clamp_min(1e-6)
+    return loss_per_row[row_has_pos].mean()
+
+
 class DualPathMFP(nn.Module):
     """Gradient-decoupled local anchor (Path A) + global/heterogeneous bottleneck (Path B) + optional Path C."""
 
@@ -589,7 +682,8 @@ class DualPathMFP(nn.Module):
                  lupi_prost_dim=256, lupi_prot_dim=256, esm_tail=None, use_hier_tree=False,
                  compact_branches=False, real_stereo_caps=False, b_rich_readout=False,
                  placeholder_chem_ids=None, stereo_caps_scope="all",
-                 stereo_gate_context=True, drop_chem_placeholders=True):
+                 stereo_gate_context=True, drop_chem_placeholders=True,
+                 use_dual_queries=False, use_topo_bias=False, use_mulsupcon=False):
         super().__init__()
         if stereo_caps_scope not in ("all", "ac"):
             raise ValueError(f"Unsupported stereo_caps_scope '{stereo_caps_scope}'; expected 'all' or 'ac'")
@@ -631,6 +725,7 @@ class DualPathMFP(nn.Module):
             clean_span_mask=clean_span_mask,
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
             use_hier_tree=use_hier_tree, b_rich_readout=b_rich_readout, use_real_caps=real_b,
+            use_dual_queries=use_dual_queries, use_topo_bias=use_topo_bias,
         )
         self.path_c = (
             PureAA34Path(
@@ -648,6 +743,10 @@ class DualPathMFP(nn.Module):
         self.use_lupi_distill = use_lupi_distill
         self.kd_prost_proj = nn.Linear(dim, lupi_prost_dim) if (use_lupi_distill and lupi_prost_dim > 0) else None
         self.kd_prot_proj = nn.Linear(dim, lupi_prot_dim) if (use_lupi_distill and lupi_prot_dim > 0) else None
+        self.b_supcon_proj = (
+            nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 128))
+            if use_mulsupcon else None
+        )
         self.esm_tail = None
         if esm_tail is not None:
             from ..esm_tail import DualAdapterESMTail
@@ -668,6 +767,8 @@ class DualPathMFP(nn.Module):
             group_b.extend(self.kd_prost_proj.parameters())
         if self.kd_prot_proj is not None:
             group_b.extend(self.kd_prot_proj.parameters())
+        if self.b_supcon_proj is not None:
+            group_b.extend(self.b_supcon_proj.parameters())
         if self.esm_tail is not None:
             group_b.extend(self.esm_tail.adapter_parameters("b"))
         groups = [group_a, group_b]
@@ -857,6 +958,12 @@ class DualPathMFP(nn.Module):
                 )
         if self.path_b.hier_tree is not None and "path_b_hier" in output:
             terms["hier_tree"] = self.path_b.hier_tree.compute_loss(output["path_b_hier"], targets)
+        if self.training and self.b_supcon_proj is not None and settings.get("mulsupcon", 0.0) > 0.0:
+            z_b = self.b_supcon_proj(output["path_b_latent_vec"])
+            cids = batch.get("cluster_id") if batch is not None else None
+            terms["mulsupcon"] = cluster_masked_mulsupcon_loss(
+                z_b, targets, cluster_ids=cids, temp=settings.get("mulsupcon_temp", 0.15),
+            )
         return terms
 
     def compute_loss(self, batch, settings, return_output=False):
@@ -892,6 +999,7 @@ class DualPathMFP(nn.Module):
                   + settings.get("b_latent", 0.15) * terms.get("b_latent", 0.0)
                   + settings.get("sym_rank", 0.0) * terms.get("sym_rank", 0.0)
                   + settings.get("hier_tree", 0.30) * terms.get("hier_tree", 0.0)
+                  + settings.get("mulsupcon", 0.0) * terms.get("mulsupcon", 0.0)
                   + lupi_feat_w * terms.get("lupi_feat", 0.0)
                   + lupi_kd_w * terms.get("lupi_kd_b", 0.0))
         loss_c = terms.get("path_c_cls", 0.0)

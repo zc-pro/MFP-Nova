@@ -141,8 +141,20 @@ def main(argv=None):
                              help="DualPath-MFP: Path B gated FFN readout, training-only b_latent head (decoder_depth=0), and amphipathic moment token")
             sub.add_argument("--esm-tail-layer", type=int,
                              help="DualPath-MFP: enable DualAdapterESMTail LoRA from prefix layer (e.g. 29)")
+            sub.add_argument("--esm-lora-rank", type=int, default=8,
+                             help="DualPath-MFP: LoRA rank for DualAdapterESMTail (default 8)")
+            sub.add_argument("--esm-lora-dropout", type=float, default=0.1,
+                             help="DualPath-MFP: LoRA dropout for DualAdapterESMTail (default 0.1)")
+            sub.add_argument("--esm-grad-checkpoint", action="store_true",
+                             help="DualPath-MFP: enable gradient checkpointing inside DualAdapterESMTail layers")
             sub.add_argument("--esm-lr", type=float,
                              help="Override LoRA tail learning rate (default 5e-5 when --esm-tail-layer is set)")
+            sub.add_argument("--mulsupcon-weight", type=float, default=0.0,
+                             help="DualPath-MFP: Cluster-Masked MulSupCon loss weight on Path B latent_vec (e.g. 0.08)")
+            sub.add_argument("--dual-queries", action="store_true",
+                             help="DualPath-MFP: enable zero-init Positive-Negative Dual Label Queries in Path B")
+            sub.add_argument("--topo-bias", action="store_true",
+                             help="DualPath-MFP: enable zero-init cyclic/disulfide/modification topology Pair Bias in Path B")
             sub.add_argument("--cluster-balance-alpha", type=float,
                              help="Train cluster power-law positive risk exponent (e.g. 0.35)")
             sub.add_argument("--fold-dir", help="Sequence study: share training-only B0 fold checkpoints")
@@ -365,7 +377,7 @@ def main(argv=None):
                 config["model"]["interval_evidence"] = True
             if args.stage is not None and args.model != "privilegedbridge":
                 raise ValueError("--stage is a PrivilegedBridge option")
-            if args.initialize_from and args.model not in ("privilegedbridge", "theraset", *HH_MODELS, HH_V16, HH_V17):
+            if args.initialize_from and args.model not in ("privilegedbridge", "theraset", *HH_MODELS, HH_V16, HH_V17, DUALPATH_MFP):
                 raise ValueError("--initialize-from is unavailable for this research model")
             if args.hh_relation is not None or args.hh_ranking is not None:
                 if args.model != "hh_setreread" or args.resume:
@@ -604,17 +616,32 @@ def main(argv=None):
                     parser.error("--esm-tail-layer requires --model dualpath_mfp")
                 enc = config["encoder"]
                 config["encoder"]["representation_layer"] = args.esm_tail_layer
+                rank = int(getattr(args, "esm_lora_rank", 8))
                 config.setdefault("model", {})["esm_tail"] = {
                     "name": enc["name"],
                     "revision": enc["revision"],
                     "representation_layer": args.esm_tail_layer,
-                    "rank": 8,
-                    "alpha": 16,
-                    "dropout": 0.1,
+                    "rank": rank,
+                    "alpha": 2 * rank,
+                    "dropout": float(getattr(args, "esm_lora_dropout", 0.1)),
+                    "grad_checkpoint": bool(getattr(args, "esm_grad_checkpoint", False)),
                 }
                 config["train"].setdefault("esm_learning_rate", 5e-5)
             if getattr(args, "esm_lr", None) is not None:
                 config["train"]["esm_learning_rate"] = args.esm_lr
+            if getattr(args, "mulsupcon_weight", 0.0) > 0.0:
+                if args.model != DUALPATH_MFP:
+                    parser.error("--mulsupcon-weight requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_mulsupcon"] = True
+                config.setdefault("loss", {})["mulsupcon"] = float(args.mulsupcon_weight)
+            if getattr(args, "dual_queries", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--dual-queries requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_dual_queries"] = True
+            if getattr(args, "topo_bias", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--topo-bias requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_topo_bias"] = True
             if args.cluster_balance_alpha is not None:
                 config["train"]["cluster_balance_alpha"] = args.cluster_balance_alpha
             if args.patience is not None:

@@ -88,13 +88,13 @@ def _make_sample(length, input_dim=32, pep_dim=16, orth_dim=0, num_labels=8, see
 
 
 def _small_dualpath(stats, input_dim=32, pep_dim=16, orth_dim=0, num_labels=8,
-                    b_decoder_depth=2, full_branch_rdrop=True, use_aa34_path=False):
+                    b_decoder_depth=2, full_branch_rdrop=True, use_aa34_path=False, **kwargs):
     return DualPathMFP(
         input_dim=input_dim, num_labels=num_labels, vocab_size=16, statistics=stats,
         peptide_input_dim=pep_dim, orth_input_dim=orth_dim, dim=64, heads=4, cnn_channels=16, pair_dim=16,
         b_seq_depth=2, b_prop_depth=1, b_latent_count=8, b_latent_depth=2,
         b_decoder_depth=b_decoder_depth, full_branch_rdrop=full_branch_rdrop,
-        use_aa34_path=use_aa34_path,
+        use_aa34_path=use_aa34_path, **kwargs,
     )
 
 
@@ -310,3 +310,47 @@ def test_tripath_aa34_gradient_isolation_and_independent_clipping():
     for grp in groups:
         norm = torch.nn.utils.clip_grad_norm_(grp, 5.0)
         assert torch.isfinite(norm) and norm > 0
+
+
+def test_step_b3pp_dual_queries_topo_bias_mulsupcon_and_warmstart():
+    torch.manual_seed(0)
+    stats = _dummy_statistics(8)
+    samples = [_make_sample(10, seed=20), _make_sample(14, seed=21), _make_sample(12, seed=22), _make_sample(16, seed=23)]
+    for idx, s in enumerate(samples):
+        s["cluster_id"] = torch.tensor(idx, dtype=torch.long)
+        s["real_mod_flags"] = torch.tensor([False, False, idx % 2 == 0, False], dtype=torch.bool)
+        s["aa"][1] = 2
+        s["aa"][-2] = 2
+    samples[0]["y"] = torch.tensor([1, 0, 1, 0, 0, 0, 0, 0], dtype=torch.float32)
+    samples[1]["y"] = torch.tensor([1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.float32)
+    samples[2]["y"] = torch.tensor([0, 1, 0, 0, 0, 0, 0, 0], dtype=torch.float32)
+    samples[3]["y"] = torch.tensor([0, 1, 0, 1, 0, 0, 0, 0], dtype=torch.float32)
+    batch = collate_multimodal(samples)
+
+    base = _small_dualpath(stats, use_aa34_path=True)
+    b3pp = _small_dualpath(
+        stats, use_aa34_path=True, use_dual_queries=True, use_topo_bias=True, use_mulsupcon=True,
+    )
+    res = b3pp.load_state_dict(base.state_dict(), strict=False)
+    allowed_new = ("path_b.neg_", "path_b.pair_topo.", "b_supcon_proj.")
+    assert not res.unexpected_keys
+    assert all(k.startswith(allowed_new) for k in res.missing_keys)
+
+    base.eval()
+    b3pp.eval()
+    with torch.no_grad():
+        out_base = base(batch)
+        out_b3pp = b3pp(batch)
+    torch.testing.assert_close(out_b3pp["path_b_logits"], out_base["path_b_logits"], atol=1e-5, rtol=1e-5)
+
+    b3pp.train()
+    loss, terms, _ = b3pp.compute_loss(
+        batch, {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2,
+                "evidence": 0.1, "b_latent": 0.15, "modality_dropout": 0.0, "rdrop": 0.0, "mulsupcon": 0.08},
+        return_output=True,
+    )
+    assert "mulsupcon" in terms and torch.isfinite(terms["mulsupcon"]) and float(terms["mulsupcon"]) > 0.0
+    loss.backward()
+    assert b3pp.path_b.neg_scale.grad is not None and torch.isfinite(b3pp.path_b.neg_scale.grad).all()
+    assert b3pp.path_b.pair_topo.weight.grad is not None and torch.isfinite(b3pp.path_b.pair_topo.weight.grad).all()
+    assert b3pp.b_supcon_proj[1].weight.grad is not None and torch.isfinite(b3pp.b_supcon_proj[1].weight.grad).all()
