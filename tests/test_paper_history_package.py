@@ -18,6 +18,12 @@ def test_history_keeps_predictions_and_reports_without_large_caches_or_smoke(tmp
     feature = root.parents[1] / "features"
     feature.mkdir()
     np.savez(feature / "test_predictions.npz", targets=[[1]], probabilities=[[.9]])
+    old_zip = projects / "MFP-Nova/runs/theraset_all_therapep49.zip"
+    old_zip.parent.mkdir(parents=True)
+    with ZipFile(old_zip, "w") as old:
+        old.writestr("task/model/test.json", "{}")
+        old.writestr("task/model/best.pt", b"omitted weight")
+        old.writestr("task/features/test.json", "{}")
     archive = package(projects, tmp_path / "download")
     with ZipFile(archive) as z:
         names = z.namelist()
@@ -26,3 +32,6 @@ def test_history_keeps_predictions_and_reports_without_large_caches_or_smoke(tmp
         assert not any("model.bin" in name or "seed42_epochs1/" in name or "/features/" in name for name in names)
         content = json.loads(z.read("contents.json"))
         assert content["missing_sources"]
+        assert any(name.endswith("theraset_all_therapep49/task/model/test.json") for name in names)
+        assert not any(name.endswith("best.pt") for name in names)
+        assert str(old_zip) not in content["missing_sources"]

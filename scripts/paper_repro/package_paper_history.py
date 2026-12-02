@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -35,6 +36,30 @@ def short_run(folder):
     return False
 
 
+def add_result_archive(z, source, projects):
+    """Read an existing results ZIP as an archive, never as a missing directory."""
+    count = 0
+    prefix = Path("history") / source.relative_to(projects).with_suffix("")
+    with ZipFile(source) as original:
+        for member in original.infolist():
+            path = Path(member.filename)
+            if member.is_dir() or path.is_absolute() or ".." in path.parts:
+                continue
+            if any(part in EXCLUDE_DIRS or "smoke" in part.lower()
+                   or re.search(r"(?:^|_)epochs[12](?:_|$)", part) for part in path.parts[:-1]):
+                continue
+            suffix = path.suffix.lower()
+            keep = suffix in {".json", ".jsonl", ".csv", ".tsv", ".log", ".txt", ".yaml", ".yml", ".md"}
+            if suffix in {".npz", ".npy"}:
+                keep = any(s in path.stem.lower() for s in ("pred", "prob", "logit", "target", "label"))
+            if not keep:
+                continue
+            with original.open(member) as src, z.open((prefix / path).as_posix(), "w", force_zip64=True) as dest:
+                shutil.copyfileobj(src, dest)
+            count += 1
+    return count
+
+
 def package(projects, output):
     reproduction = projects / "reproduction"
     sources = [reproduction / "results", reproduction / "therapep_runs",
@@ -54,6 +79,11 @@ def package(projects, output):
     entries, seen, missing = [], set(), []
     with ZipFile(archive, "w", ZIP_DEFLATED) as z:
         for source in sources:
+            if source.is_file() and source.suffix.lower() == ".zip":
+                count = add_result_archive(z, source, projects)
+                entries.append({"source": str(source), "files": count, "type": "filtered existing ZIP"})
+                print(f"{count:5d} files from ZIP: {source}", flush=True)
+                continue
             if not source.is_dir():
                 missing.append(str(source))
                 continue
