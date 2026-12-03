@@ -791,7 +791,8 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
     reference_checkpoint = checkpoint or initial or anchor
     family_supervision = hh_v20 and config["model"]["mode"] in ("auxiliary", "full")
     localize_terminals = hh_v20 and config["model"]["mode"] not in HH_V20_CHEMICAL_MODES
-    sequence_only = setreread or config["model_name"] in SEQUENCE_ONLY_MODELS
+    from .data import LITERATURE_TRACKS
+    sequence_only = setreread or config["model_name"] in SEQUENCE_ONLY_MODELS or config["data"]["track"] in LITERATURE_TRACKS
     train_indices = held_indices = None
     if inner_fold is not None:
         from .data import PeptideData

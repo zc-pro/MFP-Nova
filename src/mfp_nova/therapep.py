@@ -218,13 +218,16 @@ def init_multimodal(source, statistics, min_support, max_factors):
     source.statistics = statistics
 
 
+_AA_INDEX = {c: idx + 1 for idx, c in enumerate("ACDEFGHIKLMNPQRSTVWY")}
+
+
 def sequence_sample(data, i, esm):
     import torch
     length = len(data.sequences[i])
-    aa = torch.tensor(["ACDEFGHIKLMNPQRSTVWY".index(c)+1 for c in data.sequences[i]])
+    aa = torch.tensor([_AA_INDEX.get(c.upper(), 0) for c in data.sequences[i]], dtype=torch.long)
     quality = torch.zeros(3, 6)
     quality[0] = 1
-    return {"esm": esm, "aa": aa, "mask": torch.ones(length, dtype=torch.bool),
+    return {"esm": torch.as_tensor(esm), "aa": aa, "mask": torch.ones(length, dtype=torch.bool),
             "d": torch.zeros(length, dtype=torch.long), "residue_chem": torch.zeros(length, dtype=torch.long),
             "chemical": torch.zeros(1, dtype=torch.long), "coords": torch.zeros(length, 3),
             "geometry": torch.zeros(length, 16), "struct_mask": torch.zeros(length, dtype=torch.bool),
@@ -234,7 +237,8 @@ def sequence_sample(data, i, esm):
             "phys": torch.zeros(515), "phys_mask": torch.zeros(515, dtype=torch.bool),
             "struct_global": torch.zeros(25), "struct_global_mask": torch.zeros(25, dtype=torch.bool),
             "quality": quality, "y": torch.from_numpy(data.y[i].astype(np.float32)),
-            "row_id": torch.tensor(int(data.rows[i]))}
+            "row_id": torch.tensor(int(data.rows[i])),
+            "cluster_id": torch.tensor(int(data.clusters[i]), dtype=torch.long)}
 
 
 def groups(data, indices):

@@ -59,8 +59,9 @@ class FrozenEncoder:
         # Case carries stereochemical annotations in the dataset. PLM consumes
         # residue identities only; source strings and D masks remain unchanged.
         sequences = [s.upper() for s in sequences]
-        if any(not s or set(s) - set(ALPHABET) for s in sequences):
-            raise ValueError("Encoder requires a nonempty, resolved 20-AA backbone")
+        allowed = set(ALPHABET) if self.is_t5 else set(ALPHABET + "X")
+        if any(not s or set(s) - allowed for s in sequences):
+            raise ValueError("Encoder requires a nonempty, resolved backbone")
         if self.is_t5:
             prefix = "<AA2fold> " if self.is_prost_t5 else ""
             formatted = [prefix + " ".join(s) for s in sequences]

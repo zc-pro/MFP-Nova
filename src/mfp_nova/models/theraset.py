@@ -102,7 +102,7 @@ class MotifCNN(nn.Module):
 
     def residue_inputs(self, batch):
         x = self.input(self.encoding[batch["aa"]])
-        if self.chemical_evidence:
+        if self.chemical_evidence and "chemical" in batch:
             global_chem = masked_mean(self.chem(batch["chemical"]), batch["chemical"] != 0)
             x = x + self.d(batch["d"]) + self.chem(batch["residue_chem"]) + global_chem[:, None]
         elif self.chirality_only and self.d is not None and "d" in batch:

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .data import PeptideData, CachedPeptides
+from .data import PeptideData, CachedPeptides, LITERATURE_TRACKS
 from .therapep import TRACKS as THERAPEP_TRACKS
 
 
@@ -110,8 +110,8 @@ def gram_positive_multipliers(data, mode):
 
 def function_projection(labels, track):
     """Independent-function groups. Antimicrobial is generic evidence, not another function."""
-    if track in (*THERAPEP_TRACKS, "rich48"):
-        # Published aliases and the global therapeutic flag do not define 15
+    if track in (*THERAPEP_TRACKS, *LITERATURE_TRACKS, "rich48"):
+        # Published aliases, literature tasks, and the global therapeutic flag do not define 15
         # independent functions; do not fabricate the major15 MFP projection.
         return None
     axes = ["antibacterial", "antifungal", "antiparasitic", "antiviral", "antimicrobial",
@@ -216,6 +216,9 @@ class MultimodalData:
                  sequence_chemistry=False, train_indices=None, localize_terminals=False):
         self.data = PeptideData(root, track)
         self.root = Path(root)
+        if track in LITERATURE_TRACKS:
+            sequence_only = True
+            sequence_chemistry = False
         self.sequence_only = sequence_only
         self.sequence_chemistry = sequence_chemistry
         self.localize_terminals = localize_terminals
@@ -370,6 +373,9 @@ class MultimodalData:
             )
 
     def sample(self, i, esm):
+        if self.data.track in (*THERAPEP_TRACKS, *LITERATURE_TRACKS):
+            from .therapep import sequence_sample
+            return sequence_sample(self.data, i, esm)
         if self.sequence_only:
             sample = sequence_inputs(self.data, i, esm)
             if self.sequence_chemistry:
@@ -379,9 +385,6 @@ class MultimodalData:
             if hasattr(self.data, "clusters"):
                 sample["cluster_id"] = torch.tensor(int(self.data.clusters[i]), dtype=torch.long)
             return sample
-        if self.data.track in THERAPEP_TRACKS:
-            from .therapep import sequence_sample
-            return sequence_sample(self.data, i, esm)
         length = len(self.data.sequences[i])
         s = self.struct
         mask = s["residue_mask"][i, :length].copy()
@@ -463,8 +466,11 @@ class MultimodalData:
                    for name in sorted(set(self.source))}}
 
 
+_AA_INDEX = {c: idx + 1 for idx, c in enumerate("ACDEFGHIKLMNPQRSTVWY")}
+
+
 def backbone_inputs(sequence):
-    return {"aa": torch.tensor(["ACDEFGHIKLMNPQRSTVWY".index(c.upper())+1 for c in sequence]),
+    return {"aa": torch.tensor([_AA_INDEX.get(c.upper(), 0) for c in sequence], dtype=torch.long),
             "mask": torch.ones(len(sequence), dtype=torch.bool)}
 
 

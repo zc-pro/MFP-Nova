@@ -47,6 +47,7 @@ def main(argv=None):
             sub.add_argument("--encoder-view", choices=("primary", "peptide", "orth"), default="primary",
                              help="Extract primary ESM, short-peptide encoder, or orthogonal Path B encoder")
             sub.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=["train", "val"])
+            sub.add_argument("--max-length", type=int, help="Override encoder max_length (e.g. 256 for mtp15, 550 for mfbp5)")
             sub.add_argument("--resume-from", type=int, default=0,
                              help="Completed rows in the first split, from the interrupted extraction log")
         else:
@@ -498,6 +499,9 @@ def main(argv=None):
                 section = "train"
             config[section]["batch_size"] = args.batch_size
         if args.command == "features":
+            if getattr(args, "max_length", None) is not None:
+                enc_sec = "peptide_encoder" if peptide_view else ("orth_encoder" if orth_view else "encoder")
+                config[enc_sec]["max_length"] = int(args.max_length)
             from .encoder import prepare_features
             prepare_features(config, args.splits, config["train"]["device"], resume_from=args.resume_from,
                              encoder_view=args.encoder_view)

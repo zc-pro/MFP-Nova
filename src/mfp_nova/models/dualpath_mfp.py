@@ -967,7 +967,8 @@ class DualPathMFP(nn.Module):
         return terms
 
     def compute_loss(self, batch, settings, return_output=False):
-        view_a = training_views(batch, settings.get("modality_dropout", 0.1), 0.0)[0] if self.training else batch
+        has_modalities = "struct_mask" in batch and "phys_mask" in batch
+        view_a = training_views(batch, settings.get("modality_dropout", 0.1), 0.0)[0] if (self.training and has_modalities) else batch
         output = self(view_a)
         terms = self._branch_terms(output, batch["y"], settings, batch=batch)
         rdrop_weight = settings.get("rdrop", 0.0)

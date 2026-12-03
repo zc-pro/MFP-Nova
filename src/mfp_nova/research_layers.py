@@ -104,7 +104,8 @@ class SequenceEncoder(nn.Module):
                 features = torch.cat([self.plm_norm(features), self.peptide_norm(batch["esm_peptide"])], -1)
         plm = self.plm(features)
         x = plm+torch.sigmoid(self.input_gate(torch.cat([plm, annotated], -1)))*annotated
-        x = (x+self.position(torch.arange(x.shape[1], device=x.device)))*mask[..., None]
+        pos = torch.arange(x.shape[1], device=x.device).clamp_max(self.position.num_embeddings - 1)
+        x = (x+self.position(pos))*mask[..., None]
         shallow = x
         for layer in self.layers:
             x = layer(x, mask)

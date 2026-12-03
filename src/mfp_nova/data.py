@@ -7,7 +7,8 @@ import torch
 from torch.utils.data import Dataset
 from .therapep import TRACKS as THERAPEP_TRACKS
 
-TRACKS = ("major15", "fine39", "rich48", *THERAPEP_TRACKS)
+LITERATURE_TRACKS = ("mtp15", "mftp21", "mfbp5")
+TRACKS = ("major15", "fine39", "rich48", *THERAPEP_TRACKS, *LITERATURE_TRACKS)
 
 
 class PeptideData:
@@ -44,8 +45,8 @@ class PeptideData:
             raise ValueError(f"Unknown split: {split}")
         if augment and split != "train":
             raise ValueError("Augmentation is train-only")
-        if augment and self.track in (*THERAPEP_TRACKS, "rich48"):
-            raise ValueError("TheraPep tasks preserve published rows; no augmentation is defined")
+        if augment and self.track in (*THERAPEP_TRACKS, *LITERATURE_TRACKS, "rich48"):
+            raise ValueError("Published sequence benchmarks preserve original rows; no augmentation is defined")
         key = "train_aug_mask" if augment else f"{split}_original_mask"
         mask = self.masks[key].copy()
         if sequence_only:
