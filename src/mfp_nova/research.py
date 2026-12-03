@@ -941,7 +941,7 @@ def train(config, name, resume=None, resume_in_place=False, stop_file=None):
             if len(initial["labels"]) != len(source.data.labels):
                 raise ValueError("DualPath-MFP warm-start label count mismatch")
             result = model.load_state_dict(initial["model_state"], strict=False)
-            allowed_new = ("esm_tail.", "path_b.neg_", "path_b.pair_topo.", "b_supcon_proj.")
+            allowed_new = ("esm_tail.", "path_b.neg_", "path_b.pair_topo.", "b_supcon_proj.", "path_b.properties.intrin_")
             bad_missing = [k for k in result.missing_keys
                            if k not in frozen_tail_keys(model) and not k.startswith(allowed_new)]
             if bad_missing or result.unexpected_keys:

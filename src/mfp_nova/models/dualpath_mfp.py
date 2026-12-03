@@ -27,10 +27,15 @@ CORE_PHYS_GROUPS = (
     list(range(502, 515)),  # RDKit molecular descriptors (LogP, TPSA, HBD/HBA, rings)
 )
 DPC_SLICES = (list(range(37, 237)), list(range(237, 437)))
-# Eisenberg consensus hydrophobicity scale in project ACDEFGHIKLMNPQRSTVWY order (0 = pad).
+# Eisenberg consensus hydrophobicity scale in project ACDEFGHIKLMNPQRSTVWY order (0 = pad/X).
 EISENBERG_HYDRO = (
     0.0, 0.62, 0.29, -0.90, -0.74, 1.19, 0.48, -0.40, 1.38, -1.50, 1.06,
     0.64, -0.78, 0.12, -0.85, -2.53, -0.18, -0.05, 1.08, 0.81, 0.26,
+)
+# Radzicka-Wolfenden Boman protein-binding solubility scale (-dG transfer, kcal/mol; 0 = pad/X).
+BOMAN_SCALE = (
+    0.0, -1.81, -1.28, 8.72, 6.81, -2.98, -0.94, 4.66, -4.92, 5.55, -4.92,
+    -2.35, 6.64, 0.0, 5.54, 14.92, 3.40, 2.57, -4.04, -2.33, 0.14,
 )
 
 
@@ -48,26 +53,35 @@ def _residue_ph_charges(ph):
 class InvariantPropertyEncoder(nn.Module):
     """1 always-available intrinsic sequence biophysics token + 8 high-purity external property tokens (+optional amphipathic/v2)."""
 
-    def __init__(self, dim, heads, dropout, depth=2, biophysics_v2=False, amphipathic_token=False):
+    def __init__(self, dim, heads, dropout, depth=2, biophysics_v2=False, amphipathic_token=False,
+                 intrinsic_biophysics=False):
         super().__init__()
         self.biophysics_v2 = biophysics_v2
-        self.amphipathic_token = amphipathic_token and not biophysics_v2
+        self.amphipathic_token = amphipathic_token and not biophysics_v2 and not intrinsic_biophysics
+        self.intrinsic_biophysics = intrinsic_biophysics
         self.register_buffer("aa_props", residue_encoding())
         self.intrinsic = nn.Sequential(nn.Linear(70, dim), nn.GELU(), nn.LayerNorm(dim))
         self.core_proj = nn.ModuleList([nn.Linear(2 * len(g), dim) for g in CORE_PHYS_GROUPS])
         self.dpc_proj = nn.ModuleList([nn.Linear(2 * len(g), dim) for g in DPC_SLICES])
         self.group_embed = nn.Parameter(torch.randn(1 + len(CORE_PHYS_GROUPS) + len(DPC_SLICES), dim) * 0.02)
-        if biophysics_v2:
+        if biophysics_v2 or intrinsic_biophysics:
             self.register_buffer("q_74", _residue_ph_charges(7.4))
             self.register_buffer("q_55", _residue_ph_charges(5.5))
             self.register_buffer("eisenberg", torch.tensor(EISENBERG_HYDRO, dtype=torch.float32))
+        elif self.amphipathic_token:
+            self.register_buffer("eisenberg", torch.tensor(EISENBERG_HYDRO, dtype=torch.float32))
+        if biophysics_v2:
             self.ph_cap_proj = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.LayerNorm(dim))
             self.amphipathic_proj = nn.Sequential(nn.Linear(18, dim), nn.GELU(), nn.LayerNorm(dim))
             self.v2_group_embed = nn.Parameter(torch.randn(2, dim) * 0.02)
         elif self.amphipathic_token:
-            self.register_buffer("eisenberg", torch.tensor(EISENBERG_HYDRO, dtype=torch.float32))
             self.amphipathic_proj = nn.Sequential(nn.Linear(18, dim), nn.GELU(), nn.LayerNorm(dim))
             self.amphi_group_embed = nn.Parameter(torch.randn(1, dim) * 0.02)
+        if intrinsic_biophysics:
+            self.register_buffer("boman", torch.tensor(BOMAN_SCALE, dtype=torch.float32))
+            self.intrin_profile_proj = nn.Sequential(nn.Linear(26, dim), nn.GELU(), nn.LayerNorm(dim))
+            self.intrin_period_proj = nn.Sequential(nn.Linear(28, dim), nn.GELU(), nn.LayerNorm(dim))
+            self.intrin_group_embed = nn.Parameter(torch.randn(2, dim) * 0.02)
         self.layers = nn.ModuleList([TransformerBlock(dim, heads, dropout) for _ in range(depth)])
 
     def _intrinsic_token(self, aa, mask):
@@ -81,7 +95,7 @@ class InvariantPropertyEncoder(nn.Module):
         log_len = (length + 1.0).log() / math.log(75.0)
         return self.intrinsic(torch.cat([mean, std, net_charge, log_len], dim=-1))
 
-    def _amphipathic_token(self, aa, mask):
+    def _amphipathic_moments(self, aa, mask):
         valid = mask.float()
         length = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
         h_seq = (self.eisenberg[aa] * valid).unsqueeze(1)  # [B, 1, L]
@@ -102,7 +116,129 @@ class InvariantPropertyEncoder(nn.Module):
                 mu_mean = (mu * valid).sum(dim=1, keepdim=True) / length
                 mu_max = mu.masked_fill(~mask, 0.0).amax(dim=1, keepdim=True)
                 moments.extend([mu_max, mu_mean])
-        return self.amphipathic_proj(torch.cat(moments, dim=-1))
+        return torch.cat(moments, dim=-1)
+
+    def _amphipathic_token(self, aa, mask):
+        return self.amphipathic_proj(self._amphipathic_moments(aa, mask))
+
+    def _intrinsic_biophysics_tokens(self, aa, mask):
+        """Pure-sequence padding-invariant peptide biophysics: profile (26D) + periodicity/moments (28D)."""
+        with torch.autocast(device_type=aa.device.type, enabled=False):
+            valid = mask.float()
+            bsz, width = mask.shape
+            length = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            pos = torch.arange(width, device=aa.device, dtype=torch.float32).unsqueeze(0)  # [1, W]
+
+            boman_mean = (self.boman[aa] * valid).sum(dim=1, keepdim=True) / (5.0 * length)
+            q74_seq = self.q_74[aa] * valid
+            q55_seq = self.q_55[aa] * valid
+            h_seq = self.eisenberg[aa] * valid
+            q74_mean = q74_seq.sum(dim=1, keepdim=True) / length
+            q55_mean = q55_seq.sum(dim=1, keepdim=True) / length
+            dq_ph = q55_mean - q74_mean
+
+            is_k = ((aa == 9) & mask).float()
+            is_r = ((aa == 15) & mask).float()
+            is_d = ((aa == 3) & mask).float()
+            is_e = ((aa == 4) & mask).float()
+            is_c = ((aa == 2) & mask).float()
+            is_h = ((aa == 7) & mask).float()
+            is_p = ((aa == 13) & mask).float()
+            is_w = ((aa == 19) & mask).float()
+            is_arom_pro = (((aa == 5) | (aa == 13) | (aa == 19) | (aa == 20)) & mask).float()
+            is_antiox = (((aa == 2) | (aa == 7) | (aa == 11) | (aa == 19) | (aa == 20)) & mask).float()
+
+            q_int = (is_k + is_r) - (is_d + is_e)
+            fcr = (is_k + is_r + is_d + is_e).sum(dim=1, keepdim=True) / length
+            ncpr = q_int.sum(dim=1, keepdim=True) / length
+
+            # Sawle-Ghosh Sequence Charge Decoration (SCD), padding-invariant and asinh-compressed for long peptides.
+            diff = (pos.transpose(0, 1) - pos).clamp_min(0.0)  # [W, W], positive for m > n
+            upper = torch.triu(torch.ones((width, width), device=aa.device, dtype=torch.float32), diagonal=1)
+            sqrt_d = torch.sqrt(diff) * upper
+            scd_raw = torch.einsum("bm,mn,bn->b", q_int, sqrt_d, q_int).unsqueeze(1) / length
+            scd = torch.asinh(scd_raw)
+
+            r_cnt = is_r.sum(dim=1, keepdim=True)
+            rk_cnt = r_cnt + is_k.sum(dim=1, keepdim=True)
+            rk_ratio = torch.where(rk_cnt > 0.5, r_cnt / rk_cnt.clamp_min(1.0), torch.zeros_like(r_cnt))
+            w_frac = is_w.sum(dim=1, keepdim=True) / length
+            h_frac = is_h.sum(dim=1, keepdim=True) / length
+            antiox_frac = is_antiox.sum(dim=1, keepdim=True) / length
+
+            cys_cnt = is_c.sum(dim=1, keepdim=True)
+            cys_frac = cys_cnt / length
+            cys_even = ((cys_cnt >= 1.5) & ((cys_cnt.round().long() % 2) == 0)).float()
+            c_bool = (aa == 2) & mask
+            c_max = pos.expand(bsz, -1).masked_fill(~c_bool, -1.0).amax(dim=1, keepdim=True)
+            c_min = pos.expand(bsz, -1).masked_fill(~c_bool, float(width + 1)).amin(dim=1, keepdim=True)
+            cys_span = torch.where(cys_cnt >= 1.5, (c_max - c_min).clamp_min(0.0) / length, torch.zeros_like(cys_cnt))
+
+            is_mid = ((pos >= 2.0) & (pos < (length - 2.0)) & mask).float()
+            central_pro = (is_p * is_mid).sum(dim=1, keepdim=True) / is_mid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            central_pro = torch.where(is_mid.sum(dim=1, keepdim=True) > 0.5, central_pro, torch.zeros_like(central_pro))
+
+            # Normalized Shannon entropy over 20 canonical residues.
+            aa_oh = F.one_hot(aa.clamp(0, 20), num_classes=21)[:, :, 1:].float() * valid.unsqueeze(-1)
+            aa_freq = aa_oh.sum(dim=1) / length
+            shannon = -(aa_freq * aa_freq.clamp_min(1e-8).log()).sum(dim=1, keepdim=True) / math.log(20.0)
+
+            # Terminal N3 / C3 & N-half vs C-half polarity contrast.
+            n3_m = ((pos < 3.0) & mask).float()
+            c3_m = ((pos >= (length - 3.0).clamp_min(0.0)) & mask).float()
+            n3_den = n3_m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            c3_den = c3_m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            n3_q = (q74_seq * n3_m).sum(dim=1, keepdim=True) / n3_den
+            n3_h = (h_seq * n3_m).sum(dim=1, keepdim=True) / n3_den
+            n3_ap = (is_arom_pro * n3_m).sum(dim=1, keepdim=True) / n3_den
+            n_yg = ((aa[:, 0:1] == 20) & mask[:, 0:1]).float()
+            if width >= 2:
+                n_xp = (((aa[:, 1:2] == 13) | (aa[:, 1:2] == 1)) & mask[:, 1:2]).float()
+            else:
+                n_xp = torch.zeros_like(n_yg)
+            c3_q = (q74_seq * c3_m).sum(dim=1, keepdim=True) / c3_den
+            c3_h = (h_seq * c3_m).sum(dim=1, keepdim=True) / c3_den
+            c3_ap = (is_arom_pro * c3_m).sum(dim=1, keepdim=True) / c3_den
+
+            half = length * 0.5
+            nh_m = ((pos < half) & mask).float()
+            ch_m = ((pos >= half) & mask).float()
+            nh_den = nh_m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            ch_den = ch_m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            nc_q_diff = (q74_seq * nh_m).sum(dim=1, keepdim=True) / nh_den - (q74_seq * ch_m).sum(dim=1, keepdim=True) / ch_den
+            nc_h_diff = (h_seq * nh_m).sum(dim=1, keepdim=True) / nh_den - (h_seq * ch_m).sum(dim=1, keepdim=True) / ch_den
+
+            profile_feats = torch.cat([
+                boman_mean, q74_mean, q55_mean, dq_ph, fcr, ncpr, scd,
+                rk_ratio, w_frac, h_frac, antiox_frac,
+                cys_frac, cys_even, cys_span, central_pro, shannon,
+                n3_q, n3_h, n3_ap, n_xp, n_yg, c3_q, c3_h, c3_ap, nc_q_diff, nc_h_diff,
+            ], dim=-1)
+
+            # Lag-d autocorrelation (d in 1, 2, 3, 4, 7) on hydrophobicity & pH 7.4 charge.
+            h_mean = h_seq.sum(dim=1, keepdim=True) / length
+            h_std = (((h_seq - h_mean) * valid).square().sum(dim=1, keepdim=True) / length + 1e-4).sqrt()
+            h_norm = ((h_seq - h_mean) / h_std) * valid
+            q_std = (((q74_seq - q74_mean) * valid).square().sum(dim=1, keepdim=True) / length + 1e-4).sqrt()
+            q_norm = ((q74_seq - q74_mean) / q_std) * valid
+
+            ac_list = []
+            for d in (1, 2, 3, 4, 7):
+                if width > d:
+                    pm = (mask[:, :-d] & mask[:, d:]).float()
+                    cnt = pm.sum(dim=1, keepdim=True)
+                    has_p = cnt > 0.5
+                    den = cnt.clamp_min(1.0)
+                    h_ac = torch.where(has_p, (h_norm[:, :-d] * h_norm[:, d:] * pm).sum(dim=1, keepdim=True) / den,
+                                       torch.zeros_like(cnt))
+                    q_ac = torch.where(has_p, (q_norm[:, :-d] * q_norm[:, d:] * pm).sum(dim=1, keepdim=True) / den,
+                                       torch.zeros_like(cnt))
+                else:
+                    h_ac = q_ac = torch.zeros((bsz, 1), device=aa.device, dtype=torch.float32)
+                ac_list.extend([h_ac, q_ac])
+            period_feats = torch.cat([*ac_list, self._amphipathic_moments(aa, mask)], dim=-1)
+
+        return self.intrin_profile_proj(profile_feats), self.intrin_period_proj(period_feats)
 
     def _biophysics_v2_tokens(self, aa, batch):
         mask = batch["mask"]
@@ -160,6 +296,12 @@ class InvariantPropertyEncoder(nn.Module):
             amphi_m = mask.any(dim=1, keepdim=True)
             x = torch.cat([x, amphi_tok * amphi_m.unsqueeze(-1)], dim=1)
             m = torch.cat([m, amphi_m], dim=1)
+        if self.intrinsic_biophysics:
+            prof_tok, per_tok = self._intrinsic_biophysics_tokens(clean_aa, mask)
+            ib_x = torch.stack([prof_tok, per_tok], dim=1) + self.intrin_group_embed.unsqueeze(0)
+            ib_m = mask.any(dim=1, keepdim=True).expand(-1, 2)
+            x = torch.cat([x, ib_x * ib_m.unsqueeze(-1)], dim=1)
+            m = torch.cat([m, ib_m], dim=1)
         for layer in self.layers:
             x = layer(x, m)
         return x, m
@@ -225,7 +367,7 @@ class GlobalBottleneckPath(nn.Module):
                  latent_depth=4, decoder_depth=0, dropout=0.25, span_mask_prob=0.15,
                  clean_span_mask=False, biophysics_v2=False, use_bio_head=False, bio_statistics=None,
                  use_hier_tree=False, b_rich_readout=False, use_real_caps=False,
-                 use_dual_queries=False, use_topo_bias=False):
+                 use_dual_queries=False, use_topo_bias=False, use_intrinsic_biophysics=False):
         super().__init__()
         if use_hier_tree and use_bio_head:
             raise ValueError("use_hier_tree and use_bio_head are mutually exclusive")
@@ -249,6 +391,7 @@ class GlobalBottleneckPath(nn.Module):
         self.properties = InvariantPropertyEncoder(
             dim, heads, dropout, depth=prop_depth,
             biophysics_v2=biophysics_v2, amphipathic_token=(b_rich_readout and not biophysics_v2),
+            intrinsic_biophysics=use_intrinsic_biophysics,
         )
         self.geom_node = nn.Sequential(nn.Linear(16, dim), nn.GELU(), nn.LayerNorm(dim))
         self.dssp_emb = nn.Embedding(10, dim)
@@ -683,7 +826,8 @@ class DualPathMFP(nn.Module):
                  compact_branches=False, real_stereo_caps=False, b_rich_readout=False,
                  placeholder_chem_ids=None, stereo_caps_scope="all",
                  stereo_gate_context=True, drop_chem_placeholders=True,
-                 use_dual_queries=False, use_topo_bias=False, use_mulsupcon=False):
+                 use_dual_queries=False, use_topo_bias=False, use_mulsupcon=False,
+                 use_intrinsic_biophysics=False):
         super().__init__()
         if stereo_caps_scope not in ("all", "ac"):
             raise ValueError(f"Unsupported stereo_caps_scope '{stereo_caps_scope}'; expected 'all' or 'ac'")
@@ -726,6 +870,7 @@ class DualPathMFP(nn.Module):
             biophysics_v2=biophysics_v2, use_bio_head=use_bio_head, bio_statistics=bio_statistics,
             use_hier_tree=use_hier_tree, b_rich_readout=b_rich_readout, use_real_caps=real_b,
             use_dual_queries=use_dual_queries, use_topo_bias=use_topo_bias,
+            use_intrinsic_biophysics=use_intrinsic_biophysics,
         )
         self.path_c = (
             PureAA34Path(

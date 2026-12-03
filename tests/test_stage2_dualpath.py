@@ -354,3 +354,31 @@ def test_step_b3pp_dual_queries_topo_bias_mulsupcon_and_warmstart():
     assert b3pp.path_b.neg_scale.grad is not None and torch.isfinite(b3pp.path_b.neg_scale.grad).all()
     assert b3pp.path_b.pair_topo.weight.grad is not None and torch.isfinite(b3pp.path_b.pair_topo.weight.grad).all()
     assert b3pp.b_supcon_proj[1].weight.grad is not None and torch.isfinite(b3pp.b_supcon_proj[1].weight.grad).all()
+
+
+def test_intrinsic_biophysics_padding_invariance_and_edge_cases():
+    torch.manual_seed(7)
+    stats = _dummy_statistics(8)
+    s_short = _make_sample(2, seed=30)
+    s_short["aa"] = torch.tensor([20, 13], dtype=torch.long)  # YP (2-aa peptide)
+    s_med = _make_sample(15, seed=31)
+    s_med["aa"][3] = 0  # unknown X residue
+    s_long = _make_sample(24, seed=32)
+
+    model = _small_dualpath(stats, b_decoder_depth=0, use_aa34_path=True, use_intrinsic_biophysics=True).eval()
+    with torch.no_grad():
+        out_single = model(collate_multimodal([s_short]))["path_b_logits"]
+        out_mixed = model(collate_multimodal([s_short, s_med, s_long]))["path_b_logits"][0:1]
+    torch.testing.assert_close(out_single, out_mixed, atol=1e-4, rtol=1e-4)
+
+    model.train()
+    loss, _, out = model.compute_loss(
+        collate_multimodal([s_short, s_med, s_long]),
+        {"unlabeled_weight": 0.3, "b_unlabeled_weight": 0.45, "direct": 0.2, "evidence": 0.1,
+         "b_latent": 0.15, "modality_dropout": 0.0, "rdrop": 0.0},
+        return_output=True,
+    )
+    assert torch.isfinite(loss) and torch.isfinite(out["logits"]).all()
+    loss.backward()
+    assert model.path_b.properties.intrin_profile_proj[0].weight.grad is not None
+    assert model.path_b.properties.intrin_period_proj[0].weight.grad is not None

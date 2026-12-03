@@ -156,6 +156,8 @@ def main(argv=None):
                              help="DualPath-MFP: enable zero-init Positive-Negative Dual Label Queries in Path B")
             sub.add_argument("--topo-bias", action="store_true",
                              help="DualPath-MFP: enable zero-init cyclic/disulfide/modification topology Pair Bias in Path B")
+            sub.add_argument("--intrinsic-biophysics", action="store_true",
+                             help="DualPath-MFP: add pure-sequence Boman/SCD/R-K/terminal/lag-d/amphipathic biophysics tokens in Path B")
             sub.add_argument("--cluster-balance-alpha", type=float,
                              help="Train cluster power-law positive risk exponent (e.g. 0.35)")
             sub.add_argument("--fold-dir", help="Sequence study: share training-only B0 fold checkpoints")
@@ -646,6 +648,10 @@ def main(argv=None):
                 if args.model != DUALPATH_MFP:
                     parser.error("--topo-bias requires --model dualpath_mfp")
                 config.setdefault("model", {})["use_topo_bias"] = True
+            if getattr(args, "intrinsic_biophysics", False):
+                if args.model != DUALPATH_MFP:
+                    parser.error("--intrinsic-biophysics requires --model dualpath_mfp")
+                config.setdefault("model", {})["use_intrinsic_biophysics"] = True
             if args.cluster_balance_alpha is not None:
                 config["train"]["cluster_balance_alpha"] = args.cluster_balance_alpha
             if args.patience is not None:
