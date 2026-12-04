@@ -1538,3 +1538,87 @@ MotifSpan 主候选为第43轮 EMA，阈值0.66，第58轮早停。相对等权�
    - **`dp35_prot_pure_b0`**（ProtT5 版去 ESM 直连）尚待补充训练与 `biophysics_v2` 无 `bio` 干扰的单因素验证；
    - **最终收官路线**：确定教师池 $\to$ 软标签蒸馏/轻量融合 $\to$ 一次性独立 `Test` 评价。
 
+---
+
+## 2026-11-29 ~ 12-04：`antigravity/dev` Stage 5 – Stage 6 演进记录与全分支迭代总账
+
+以下补充整理本分支从 `Stage 5`（`99c6efb`）至最新提交 `5109527` 的全部实验迭代，以及自项目启动（`1518a58`）以来的完整模型迭代与采纳决策总账。所有消融与选模均在严格 90% 同源簇隔离的 Train/Validation 上完成；最终定稿的 `v2_final_3seed_cos65` 已完成独立 Test 评价并归档如下。
+
+### 一、Stage 5 – Stage 6 关键实验与数据归档（`fine39` Val `8,529` 条 / `5,010` 簇，Seed 42）
+
+#### 1. `v1` 队列：Step B0 → Step B1 → Step B2 → Step B3 → Stage 6 Route A（`99c6efb` – `90cd4ad`）
+
+| 实验臂 / 阶段 | 提交 | 核心改动 | Raw `@0.50` | `Macro-AP` | `OOF StructEJ` | `D-AA` (`Raw/SEJ`) | `BioAx` / `Partial` | `IllMutex` | 是否有效 / 采纳 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| 起点 `dp35_esm_b0@best` | `9ee1e94` | 双冻结 ESM2 + `b_decoder_depth=0` + `--clean-span-mask` | 61.89% | 58.74% | 63.1679% | 53.22% / — | 68.13% / 74.73% | 0 | 基准起点 |
+| **Step B0 (`StructEJ`)** | `99c6efb` | 修复 `Mutex-EJ` 分母重归一化 + Train 固定对数优势比耦合 `pair_matrix` + 全局标量 `(pair_w, card_bias)` | — | — | **+0.26~+0.35 pp**（`dp35_esm_b0` 达 **63.1679%**） | — | — | **0** | ✅ **有效，采纳为标准解码器** |
+| **Step B1** (`dp5_b1_esm_stereo_aa34`) | `5efc0f4` | 新增 `StereoCapGate`（6D 零初始化残差门控）+ `--use-aa34-path`（内化 `Path C`） | 62.2115% | **60.97%** | **63.5599%** | 53.27% / — | 68.13% / 74.99% | 0 | ✅ **有效，成为纯单模基石** |
+| **Step B2** (`dp5_b2_esm_lupi`) | `666af91` | 在 B1 上叠加 6 教师 Train-only LUPI（`ProstT5/ProtT5` 潜变量余弦对齐 `0.25` + PU-safe 软蒸馏 `0.20`） | **62.37%** | 60.86% | **63.5995%** | **55.73%** / 50.75% | 68.48% / 74.87% | 0 | ❌ **高成本微益（相对 B1 仅 `+0.04 pp`），不作为主线单模默认配置** |
+| **Step B3** (`L29` 双路 LoRA) | `2dc4a79` | 解冻 ESM2 `L29–L33`（`DualAdapterESMTail`, `r=8`）从 B2/热启动；含 `--ddp`（`40c2b14`） | 61.39% (`@26`, Ep28 跌至 61.14%) | 60.35% | 停跑（`TrAcc=95.96%`, `ValLoss` 恶化） | — | — | — | ❌ **无效，过拟合记忆训练簇，淘汰** |
+| **Stage 6 Route A** (`hybrid_task + lupi_train_bank`) | `90cd4ad` | 基于 `B2` 的 Train-bank LOCO 任务空间检索 + ZCA 白化 | — | 60.77% | 63.6752% (`+0.0757 pp`) | — | 68.48% / — | 0 | ❌ **受监督流形塌缩限制，增幅极微（`+0.08 pp`），暂不并入主模型** |
+
+#### 2. `therapeutic_2025_v2`、Direction 2A/2B、Step B1+ 与 Step B1++（`fec679a` – `cc55ad9`）
+
+1. **`therapeutic_2025_v2`（`fec679a` / `b42e68b`）**：构建独立 `v2` 数据集，1-to-1 无损重命名 `fine39` 标签以分离 4 个纯叶家族（无 `__unknown` 后缀）与 9 个可细分家族 `<parent>__unknown` / `<parent>__<subtype>`，保留精确 `row_id / cluster_id / splits / Y`。`90b4708` 补充 `v1->v2` 规范标签映射兼容。✅ **采纳为最终主基准数据规范**。
+2. **Direction 2A（`38a76c4`，`--unknown-aware-pu`）**：修复 `antimicrobial__unknown`、`sym_rank` 与 `lupi_kd` 对未测亚类的盲区。在 B2 上将 `Path B Raw` 拉升 `+1.14 pp`（`59.05% → 60.19%`）、`Macro-AP` 达 `61.24%`、`Top-1` 达 `70.92%`，但 `StructEJ` 微降（`63.5995% → 63.4915%`）。随后在无 LUPI 的 `armG` 上单开取得 `OOF StructEJ = 63.8904%`、`BioAx = 68.51%`、`CZ = 1,882`，但与 `armE` 合并（`v2_arm1_anchor`）产生 `-0.52 pp` 负交互，故未合入最终单模。
+3. **Direction 2B（`99074c2`，`HybridTreeHead`）**：为 Path B 新增层次树头，但无权 BCE 树头与主损失 PU-ASL 冲突，使 `arm1_2b`（`63.1893%`）及 `arm_a_b1_2b`（`Raw 61.55%`）均弱于无树头同底座。❌ **不采纳为单模默认头（仅可用于集成多样性）**。
+4. **Step B1+（`a6d2d40`）与 Step B1++（`cc55ad9`）**：
+
+| 模型臂 | 核心设计 | VRAM / EpTime | Raw `@0.50` | `Macro-AP` | `OOF StructEJ` | `Full-Val StructEJ` | `D_AA` (`Raw/SEJ`) | `Path A / B / C` (Raw) | 结论 / 采纳 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `arm_b_compact` (`B1+`) | `--compact-branches` 剪除死参数/冗余槽 | 6.66G / 5m23s–8m32s | 62.07% | 60.72% | 63.4991% | — | 52.42% / — | 59.75 / 58.25 / 55.43 | ✅ **显存降 36%、提速 ~25%，采纳** |
+| `arm_c_real_stereo` (`B1+`) | 全量开启 `--real-stereo-caps`（含 256D 上下文门控+清零 `[ac]/[am]`） | 6.66G / 5m23s | 62.06% | 59.29% | 63.0919% | 63.1260% | 56.82% / 56.05% | **60.89** / 57.94 / **56.14** | 🟡 拆因定位 `Path A/C` 大涨而 `Path B` 受损 |
+| `arm_d_brich_stereo` (`B1+`) | `arm_c` + `--b-rich-readout` | 6.75G / 5m30s | 61.83% | 59.17% | 63.1823% | — | — | 60.55 / 56.80 / 56.13 | ❌ `b-rich-readout` 破坏 `Path B` 瓶颈，淘汰 |
+| **`arm_e_ac_keep_chem` (`B1++`)** | `compact` + `real-stereo-caps` 仅作用于 `A+C` (`--stereo-caps-scope ac`) + `--keep-chem-placeholders` | **~6.7G** | **62.8601%** | 59.73% | **63.8891%** | **63.9154%** | **58.34% / 59.69%** | **60.97 / 58.94 / 56.60** | ✅ **全面最优，正式采纳为最终定稿架构！** |
+| `arm_f_realcaps_8d` (`B1++`) | 三路保留 `[ac]/[am]` + 去掉 `256D` 上下文捷径（纯 8D 门控） | ~6.7G | 62.4944% | 60.00% | **63.9004%** | **63.9553%** | 53.40% / 52.29% | — | 🟡 `StructEJ` 略高但 `D_AA_SEJ` 低 `-7.40 pp` |
+| `arm_g_uapu050` (`B1++`) | `B1-Compact` + `--unknown-aware-pu`（0.50） | ~6.7G | 62.2859% | **60.40%** | 63.8904% | 63.8383% | — / 53.02% | — | 🟡 `BioAx=68.51% / Partial=75.24% / CZ=1882` 最佳，但与 `armE` 冲突 |
+| 纯 ESM2 4-模型集成 (`B2, armC, armE, armF`) | 零 ProstT5/ProtT5，4 模均权 | — | 63.3592% | — | **64.7014%** | — | — | — | 🟡 加 `b32_A+armE_B+b32_C` swap 后达 **64.7089%** |
+
+#### 3. `v2` 冷启动验证与最终定稿锁定（`6506c9c`、`5109527`）
+
+1. **`v2_stage5_b3cold`（`v2` 4 臂冷启动消融，Seed 42）**：
+   - `v2_arm1_anchor`（`armE + uapu050`，冻结 `L33`）：`Raw 62.5172%`，`OOF StructEJ 63.3740%`（Full `63.4353%`），`D_AA_SEJ 57.17%`。证实 `uapu050` 与 `armE` 存在 `-0.52 pp` 负交互（❌ 不合并）。
+   - `v2_arm2_lora`（`+ L29 LoRA`）：`OOF StructEJ 62.2132%`（`-1.16 pp`）。证实 90% 簇隔离下从头解冻 LoRA 明确记忆训练簇退化（❌ 淘汰）。
+   - `v2_arm3_lora_struct`（`+ DualQueries + TopoBias`）：`OOF StructEJ 62.6846%`（相对 `arm2 +0.47 pp`, `Macro-AP +0.64 pp`, `BioAx +1.03 pp`）。
+   - `v2_arm4_lora_supcon`（`+ MulSupCon 0.005`）：`OOF StructEJ 62.0950%`（较 `arm2 -0.12 pp`，❌ 淘汰）。
+2. **`v2_stage5_clean`（`v2` 纯净冻结 `L33` + `armE` 底座 4 臂消融，Seed 42，`epochs=65, lr_decay_epochs=100`）**：
+   - `v2c_arm1_arme_base`（纯 `armE`）：`Raw 62.24%`，`Macro-AP 59.80%`（峰值 `60.48%`），**`OOF StructEJ 63.54%`**，`BioAx 67.97%`，`Path A/B/C SEJ = 61.66/59.98/59.47%`。✅ **四臂中单模 `OOF StructEJ` 与 `Macro-AP` 最高，最终定型为纯 `armE`**。
+   - `v2c_arm2_dual_topo`（`+ DualQueries + TopoBias`）：`OOF StructEJ 63.40%`（`-0.14 pp`），但 **`BioAx = 68.38%`（`+0.41 pp` 全场最高）、`CZ = 1,893`（最少）、`≥2 轴检出 +3.75 pp`**（🟡 作为纯序列/生物轴增强可选项保留）。
+   - `v2c_arm3_intrin_bio`（`+ IntrinsicBiophysics 54D`）：`OOF StructEJ 63.12%`（`-0.42 pp`），`D_AA_SEJ = 56.87%`（全场最高）（🟡 在 `fine39` 多模态已有 515D `physchem` 下略显冗余，保留供无 `physchem` 的纯序列公开基准测试）。
+   - `v2c_arm4_clean_full`（全叠加）：`OOF StructEJ 63.05%`，`MFP-F1 = 58.09%`（全场最高），`Path A SEJ = 62.12%`；4-Arm 等权 OOF 达 **`64.63%`**。
+3. **最终 3-Seed 定稿正式评价（已完成，`runs/v2_final_3seed_cos65_20261204_110739`，commit `5109527`）**：
+   - 配置：`data/therapeutic_2025_v2`，纯 `armE` 底座（25.26M / 25.21M），`--epochs 65 --lr-decay-epochs 65 --patience 20`，`seed = 42, 43, 44`，Val 拟合 5 折 `StructEJ` 决策后解锁独立 Test 评价：
+
+| 任务 / Arm | Val Raw `@0.50` | Val OOF `StructEJ` | Val Full `StructEJ` | **Test `ACC` (`Sample Jaccard`)** | Test `Sample-F1` | Test `Micro-F1` | Test `Macro-F1` | Test `Exact Match` | Test `Macro-AP` | Test `Micro-AP` | Test `Macro/Micro AUROC` | Test `MFP-Det F1` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fine39_s42` | 61.73% | 63.04% | 63.14% | **64.04%** | 66.89% | 67.06% | 60.10% | 54.28% | 61.82% | 73.26% | 92.09% / 96.58% | 54.16% |
+| `fine39_s43` | 61.78% | 62.53% | 62.60% | **65.59%** | 68.45% | 68.55% | 60.64% | 56.16% | 62.35% | 74.06% | 91.69% / 96.57% | 54.31% |
+| `fine39_s44` | 61.59% | 62.83% | 62.91% | **64.63%** | 67.48% | 67.55% | 59.93% | 55.01% | 61.48% | 73.11% | 92.35% / 96.58% | 53.72% |
+| **`fine39 (v2)` 3-Seed 均值** | `61.70%` | `62.80%` | `62.88%` | **`64.75% ± 0.78%`** | **`67.60%`** | **`67.72%`** | **`60.22%`** | **`55.15%`** | **`61.88%`** | **`73.48%`** | **`92.04% / 96.57%`** | **`54.06%`** |
+| `major15_s42` | 66.69% | 67.71% | 67.99% | **68.78%** | 71.63% | 70.11% | 58.23% | 60.45% | 60.33% | 76.40% | 90.54% / 94.64% | 53.21% |
+| `major15_s43` | 67.58% | 68.38% | 68.43% | **68.81%** | 71.78% | 70.27% | 58.10% | 60.13% | 60.33% | 76.54% | 90.05% / 94.52% | 52.26% |
+| `major15_s44` | 67.25% | 68.39% | 68.55% | **69.08%** | 71.68% | 70.32% | 58.02% | 61.33% | 60.81% | 76.67% | 89.88% / 94.55% | 54.21% |
+| **`major15 (v2)` 3-Seed 均值** | `67.17%` | `68.16%` | `68.32%` | **`68.89% ± 0.16%`** | **`71.70%`** | **`70.23%`** | **`58.12%`** | **`60.64%`** | **`60.49%`** | **`76.54%`** | **`90.15% / 94.57%`** | **`53.23%`** |
+
+   - **里程碑结论**：25.2M 单模（零集成、零蒸馏、纯 ESM2+AA34）在 `fine39 (v2)` 独立 Test 上取得 3-Seed 均值 **`64.75%`**（峰值 **`65.59%`**，单模超越历史 69.5M 3-模 `TriEvidence-MFP` `64.09%` 与 96.4M 7-模固定融合 `65.04%`）；在 `major15 (v2)` 独立 Test 上取得 3-Seed 均值 **`68.89% ± 0.16%`**（峰值 **`69.08%`**，较 Phase 1 `ProtoRoute` `60.45%` 提升 `+8.44 pp`）。
+4. **外部公开文献基准适配（`e9bf9b7`、`5109527`）**：新增 `mtp15 / mftp21 / mfbp5`（含非标准残基 `X` 与动态 `max_length` 适配）及 `--intrinsic-biophysics`（54D 纯序列 Boman/SCD/R-K 比例/端基/lag-d 自相关/多尺度两亲矩）。
+
+---
+
+### 二、全分支模型迭代发展完整路径总账（Phase 0 → Stage 5）
+
+| 阶段 / 模型代际 | 核心架构与改动 | 关键验证数值（以当时主队列 `Val` 为准，注明任务与口径） | 是否有效 | 是否采纳（最终地位） |
+|---|---|---|---|---|
+| **Phase 0：`sequence` 基线** (`1518a58`, `f0abdf7`) | 冻结 ESM2-35M/650M + 128D 投影 + 3/5 CNN + 全局均值 + ASL | 轻量化链路与基准验证起点（240K 下游参数） | — | 🟡 保留作纯序列基线对照 |
+| **Phase 1：三模态首发三模型** (`fd79370`) — `TriRelay` / `GeoFactor` / `ProtoRoute` | 三模态流交互+标签反馈 / 异构几何因子图 / 四专家多原型路由（31–35M） | `major15` 5-Seed Test Jaccard：`60.02% / 58.02% / 60.45%`；`fine39` 5-Seed Test Jaccard：`54.50% / 54.43% / 54.15%` | 验证多模态可达性，但存在后期过拟合与融合冗余 | ❌ 早期架构被后续主线替代 |
+| **Phase 1.5：TriRelay 专项改进** (`3653248` – `f137121`) | ① 重建权重衰减；② **EMA (`0.999`)**；③ 梯度平衡 / 共享-私有分支 / RMS 竞争融合 / 关系视图一致性 | ① 重建衰减 `-2.96 pp` ❌；② **EMA 五 Seed 5/5 提升 Macro-AP `+2.60~+2.74 pp`** ✅；③ RMS 竞争融合 `major15` 达 `63.23%`，`fine39` 降至 `55.03%` | EMA 极有效；其余局部修补在单一主干上遇到交互天花板 | ✅ **EMA 永久采纳**；❌ 重建衰减/复杂一致性分支淘汰 |
+| **Phase 2：`HelixSet` 家族** (`d01e85f` – `4313d04`) | 显式 $O(L^3)$ 残基对三角更新 + `MotifPyramid` + 32 潜变量融合 + `SetDecoder` + **双冻结 ESM2(650M+150M-F)** + **Bernoulli R-Drop** + `traditional5` | `major15` 双表征 R-Drop Val Acc `64.96%`（71.7M）；`fine39` Test Jaccard `59.03%`；精简版/LoRA 尾部/早期取证均未超越原版；`decay30` 降至 `63.26%` | **双冻结 ESM2 + R-Drop + MotifPyramid + LatentFusion** 有效；$O(L^3)$ 三角过重、单主干直连强拟合过深 | ✅ **保留双 ESM2、R-Drop、MotifPyramid、LatentFusion**；❌ $O(L^3)$ 三角与完整 HelixSet 淘汰 |
+| **Phase 3：`TheraSet`** (`6bef2d2` – `be9ecae`) | 保留两级 `MotifCNN` 直接头 + 标签条件多原型证据残差修正；关闭 `label_context` 与多原型后（`no_label_context_single_prototype`）创阶段单模基线 | `major15` Val Acc `65.08%`；`fine39` Val Acc **`61.0463%`**（`micro_f1`, 10.4M），参数减 85.5% | **两级 MotifCNN + 单原型单向残差读取**远胜重型共享融合 | ✅ **直接演化为 `DualPathMFP` 的 `Path A`**；❌ 多原型与 `label_context` 淘汰 |
+| **Phase 4a：紧凑序列探索与假设验证** (`2b913fb` – `9b39ace`) — `TermiScale` / `MotifSpan` / `PrivilegedBridge` / `B0–H8` | 端点动态路由 / 单调软分段 / 三阶段特权蒸馏 / `B0` 序列主干与 `H1–H8` 假设验证 | `TermiScale` `fine39` Val `50.56%`；`MotifSpan` `51.70%`；均明显落后 `TheraSet` 纯 AA34 CNN（`57.01%`）与完整版（`58.72%–61.05%`） | 证实不可弃用多尺度 `MotifCNN` 与双冻结 PLM 上下文 | ❌ 淘汰（仅验证序列骨干边界） |
+| **Phase 4b：后置重读与演化分支** (`e2e47ae` – `8b4dfd4`) — `SetReread` / `HH V1.1–V2.0` / `V3–V7` / `XBridge` / `UnifiedEvidence` | 集合纠错编辑 / 家族辅助 / 间距带交互 / 条件残基 NLL / 分路特征 / 窗口组合 / 跨簇桥接 / 单主干统一读取 | `HH V1.7` `61.22%`（区间跨零）；`V3` `53.47%–55.09%`；`V4` `61.10%`；`XBridge` `43.58%`；`V7` `47.48%–49.80%`；`UnifiedEvidence` `57.19%` | 揭示**单主干合训塌缩**与**纯后置集合编辑收益受限**；同时发现三路专家概率等权平均（`TheraSet + no_pair + no_plm`）达 `62.22%` | ✅ **直接催生“梯度物理隔离多路”思想**；❌ 其余架构均淘汰 |
+| **Phase 5 (`Stage 0–2b`)：`DualPath-MFP`** (`9d6bd83` – `243c5a1`) | 物理 `.detach()` 梯度解耦双路（`Path A` + 无 $O(L^3)$ `Path B`）+ `InvariantPropertyEncoder` + 对称 Top-$K$ 排序 + 纯 AA34 `Path C` + 5 折 3-Param BCE + `EJ` | `dp2_2path_sym04`: Raw **`61.95%`**, 5-Fold `EJ 62.56%`; `dualpath_asl`: **`EJ 62.80%`**; `dp2_tripath_26m`: `Path C` 独救 328 条 | **全项目关键转折点**：打破单主干合训塌缩，大幅超越同期 `TheraSet`（`60.82%`） | ✅ **核心主干确立并永久采纳** |
+| **Phase 5 (`Stage 3–3.5`)：源码排障、异构基座与瓶颈回归** (`4d76b29` – `9ee1e94`) | 满额分支 R-Drop + 保留式 `terminal_caps` + 精确 `[MASK]`（`--clean-span-mask`）+ 异步分支 EMA + **`b_decoder_depth=0`** + `--b-no-peptide-esm` + `ProtT5`/`ProstT5` | `dp35_esm_b0@best`: **`62.82% EJ`**; `dp35_prost_pure_b0@best_ap`: **`62.88% EJ`**; 跨基座集成破 `64.04%` | `b_decoder_depth=2`（`SetDecoder`）被证伪（`-1.1 pp`）；`b_decoder_depth=0` + 清理修复全面有效 | ✅ **`b_decoder_depth=0`、`--clean-span-mask`、满额 R-Drop、异步 EMA 永久采纳** |
+| **Phase 5 (`Stage 4`)：`Fine39-Bio` 与 `Mutex-EJ`** (`97619b7`) | 33 对 `granularity_mutex_matrix` + `PartialLabel` 评测 + `--bio-supervision` + `--biophysics-v2` + `--cluster-balance-alpha` | `--bio-supervision` 提 `Top-5` 至 `92.43%` 但单模 `EJ` 降至 `61.1%–61.8%`；集成创 `64.20%` | `Mutex-EJ` 与 `PartialLabel` 诊断极有价值；主干换 `Y_bio` 监督导致内部梯度互搏 | ✅ **保留 `Mutex-EJ` 与生物轴诊断**；❌ `--bio-supervision` 不入最终单模 |
+| **Phase 5 (`Stage 5`)：结构化解码、立体门控与定稿 `armE`** (`99c6efb` – `5109527`) | ① **`StructEJ`**（互斥重归一化 + Train 对数优势比耦合）；② **`StereoCapGate` + 内化 `Path C`**；③ **`--compact-branches` + `--real-stereo-caps` (`scope=ac`) + `--keep-chem-placeholders`**（**`armE`**）；④ 试探 LUPI、L29 LoRA、LOCO 检索、`HybridTreeHead`、`uapu050`、`MulSupCon`、`DualQueries`、`TopoBias`、`IntrinsicBiophysics` | **`armE`**: `v1` Raw `62.86%` / **`OOF StructEJ 63.89%`** / `D_AA_SEJ 59.69%`；**`v2` 3-Seed 独立 Test（25.2M 单模）**：`fine39` **`64.75% ± 0.78%`**（峰值 **`65.59%`**, `Macro-AP 61.88%`），`major15` **`68.89% ± 0.16%`**（峰值 **`69.08%`**）；纯 ESM2 集成 Val **`64.71%`** | **`StructEJ`、`Path C`、紧凑分支与 `scope=ac` 立体化学门控**稳定正收益；从头 LoRA（`-1.16 pp`）、`MulSupCon`（`-0.12 pp`）、`uapu050` 混入 `armE`（`-0.52 pp`）、`HybridTreeHead`（`-0.4 pp`）及 `b-rich-readout` 均负收益 | ✅ **最终定型：`DualPathMFP` 纯净 `armE` + `StructEJ` 解码器**；🟡 `DualQueries+TopoBias`、`IntrinsicBiophysics` 保留作纯序列/生物轴扩展开关 |
+
+
