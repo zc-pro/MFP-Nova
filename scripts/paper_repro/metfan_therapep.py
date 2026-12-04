@@ -27,23 +27,24 @@ def prepare(task, root, output):
     info = {"task": task, "data_root": str(root), "labels": data["labels"], "splits": {}}
     for split in ("train", "val", "test"):
         selected = np.flatnonzero(data["splits"] == split)
-        literature = task == "mtp15"
+        retain_full_cohort = task in ("mtp15", "major15", "fine39")
         # Preserve the common Test cohort: this benchmark includes long peptides.
         # Use the paper's fixed-50 input convention instead of dropping rows.
-        kept = list(selected) if literature else [i for i in selected if len(data["sequences"][i]) <= 50]
+        kept = list(selected) if retain_full_cohort else [i for i in selected if len(data["sequences"][i]) <= 50]
         folder = output / "data" / split
         folder.mkdir(parents=True)
         with (folder / f"{split}.txt").open("w", encoding="utf-8") as stream:
             for i in kept:
                 bits = "".join(map(str, data["y"][i].tolist()))
-                sequence = data["sequences"][i][:50] if literature else data["sequences"][i]
+                sequence = data["sequences"][i][:50] if retain_full_cohort else data["sequences"][i]
                 stream.write(f">{bits}\n{sequence}\n")
         with (folder / "rows.csv").open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(["row_id", "ID"])
             writer.writerows((int(data["rows"][i]), data["ids"][i]) for i in kept)
         info["splits"][split] = {"source_rows": len(selected), "retained_rows": len(kept),
-                                "truncated_rows": sum(len(data["sequences"][i]) > 50 for i in kept) if literature else 0}
+                                "truncated_rows": sum(len(data["sequences"][i]) > 50 for i in kept) if retain_full_cohort else 0}
+    info["length_policy"] = "retain all rows; truncate all model inputs to 50 residues" if task in ("mtp15", "major15", "fine39") else "native filter above 50 residues"
     (output / "task.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
 
