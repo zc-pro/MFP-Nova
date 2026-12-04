@@ -306,7 +306,9 @@ def validate_cache(dataset, config, reference=None):
     meta = dataset.meta
     if meta["name"] != config["encoder"]["name"] or meta["max_length"] != config["encoder"]["max_length"]:
         raise ValueError("Configured ESM differs from cache")
-    if config["encoder"]["revision"] not in (meta["requested_revision"], meta["resolved_revision"]):
+    ref_resolved = reference.get("resolved_revision") if reference is not None else None
+    if (config["encoder"]["revision"] not in (meta["requested_revision"], meta["resolved_revision"])
+            and not (ref_resolved is not None and meta["resolved_revision"] == ref_resolved)):
         raise ValueError("Configured ESM revision differs from cache")
     layer = config["encoder"].get("representation_layer")
     if meta.get("representation_layer") != layer or (layer is not None and not meta.get("special_tokens_cached")):
@@ -331,7 +333,9 @@ def validate_cache(dataset, config, reference=None):
             raise ValueError("This architecture does not support dual frozen encoders")
         if peptide["name"] != settings["name"] or peptide["max_length"] != settings["max_length"]:
             raise ValueError("Configured peptide encoder differs from cache")
-        if settings["revision"] not in (peptide["requested_revision"], peptide["resolved_revision"]):
+        ref_pep_resolved = (reference.get("peptide_encoder") or {}).get("resolved_revision") if reference is not None else None
+        if (settings["revision"] not in (peptide["requested_revision"], peptide["resolved_revision"])
+                and not (ref_pep_resolved is not None and peptide["resolved_revision"] == ref_pep_resolved)):
             raise ValueError("Configured peptide encoder revision differs from cache")
         if peptide.get("representation_layer") is not None:
             raise ValueError("Peptide view requires final-layer features")
