@@ -12,6 +12,7 @@ Runs in `MFP-Nova` env (~30s on CPU, or ~10s on 1 GPU) with ZERO Test access:
 """
 
 import argparse
+import faulthandler
 import os
 import time
 from pathlib import Path
@@ -221,6 +222,8 @@ def main():
     z_mlp_pre_full[va_matched_pos] = vp_pre_m
 
     # 2) Build current Champion stack (PLMs + W4View Chem5 Align-kNN + S1 ExactMutex)
+    faulthandler.dump_traceback_later(15, repeat=True)
+    print(f"[B1 {time.time()-t0:.1f}s] Loading SW caches & computing fine39 Align-kNN...", flush=True)
     z1, z2 = np.load(args.sw_cache, allow_pickle=False), np.load(args.extra_cache, allow_pickle=False)
     views = {
         "BLOSUM62_sw": (z1["blo_sym_idx"], z1["blo_sym_sc"]),
@@ -238,6 +241,7 @@ def main():
     s_gate = (0.40 * z1["blo_sym_sc"][:, 0] + 0.25 * s_max_pam
               + 0.20 * z2["bio_sym_sc"][:, 0] + 0.15 * np.clip(z2["nw_sym_sc"][:, 0], 0.0, 1.0))
 
+    print(f"[B2 {time.time()-t0:.1f}s] Loading fine39 Val npzs ({len(args.extra_val_npz)} extra)...", flush=True)
     run_dir = Path(args.run_dir)
     probs39, rid39 = load_seed_probs(run_dir, "fine39")
     for xp in args.extra_val_npz:
@@ -246,10 +250,12 @@ def main():
                 raise ValueError(f"row_id mismatch in {xp}")
             probs39.append(np.asarray(z["probabilities"], dtype=np.float64))
 
+    print(f"[B3 {time.time()-t0:.1f}s] Loading major15 dataset + label_statistics...", flush=True)
     m15 = PeptideData(args.data_root, "major15")
     tr15, va15 = m15.indices("train"), m15.indices("val")
     st15 = label_statistics(m15.y[tr15], m15.clusters[tr15], list(m15.labels))
     logw15 = np.log(np.maximum(np.asarray(st15["positive_weights"], dtype=np.float64), 1e-6))
+    print(f"[B4 {time.time()-t0:.1f}s] Loading major15 Val npzs ({len(args.extra_m15_npz)} extra)...", flush=True)
     probs15, rid15 = load_seed_probs(run_dir, "major15")
     for xp in args.extra_m15_npz:
         with np.load(xp, allow_pickle=False) as z:
@@ -262,6 +268,7 @@ def main():
     tr39_in_m15 = np.array([{int(r): i for i, r in enumerate(m15.rows)}[int(r)] for r in rid_tr], dtype=np.int64)
     y15_tr = m15.y[tr39_in_m15].astype(bool)
     prior15 = (y15_tr.sum(axis=0).astype(np.float64) + 0.5) / (len(y15_tr) + 1.0)
+    print(f"[B5 {time.time()-t0:.1f}s] Computing major15 Align-kNN...", flush=True)
     p15_align = sum(
         w_4v[k] * knn_probabilities(ni, ns, y15_tr, prior15, top_k=16, tau=12.0, alpha0=0.05,
                                     chem_q=chem5_va, chem_t=chem5_tr, beta_chem=1.5)
