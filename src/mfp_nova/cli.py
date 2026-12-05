@@ -39,6 +39,9 @@ def main(argv=None):
                          help="Select orthogonal T5 preset (Rostlab/ProstT5 or Rostlab/prot_t5_xl_half_uniref50-enc)")
         sub.add_argument("--orth-name", help="Custom HuggingFace repo or local path for orthogonal Path B encoder")
         sub.add_argument("--orth-revision", default="main", help="Revision for --orth-name / --orth-model")
+        sub.add_argument("--primary-name", help="Override primary encoder repo/name to match custom feature cache")
+        sub.add_argument("--primary-revision", default="main", help="Revision for --primary-name")
+        sub.add_argument("--no-peptide-esm", action="store_true", help="Disable peptide_encoder/peptide_features for pure single-PLM runs")
         sub.add_argument("--track", choices=TRACKS)
         sub.add_argument("--device")
         sub.add_argument("--batch-size", type=int, help="Encoder batch for features; head batch for train")
@@ -492,6 +495,13 @@ def main(argv=None):
             config["data"]["peptide_features"] = args.peptide_feature_root
         if args.orth_feature_root is not None:
             config["data"]["orth_features"] = args.orth_feature_root
+        if getattr(args, "primary_name", None):
+            config["encoder"]["name"] = args.primary_name
+            config["encoder"]["revision"] = args.primary_revision
+            config["encoder"].pop("representation_layer", None)
+        if getattr(args, "no_peptide_esm", False):
+            config.pop("peptide_encoder", None)
+            config["data"].pop("peptide_features", None)
         if args.device is not None:
             config["train"]["device"] = args.device
         if args.batch_size is not None:

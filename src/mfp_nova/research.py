@@ -357,7 +357,9 @@ def validate_cache(dataset, config, reference=None):
             raise ValueError("Only dualpath_mfp supports an orthogonal Path B encoder cache")
         if orth["name"] != orth_settings["name"] or orth["max_length"] != orth_settings["max_length"]:
             raise ValueError("Configured orthogonal encoder differs from cache")
-        if orth_settings["revision"] not in (orth["requested_revision"], orth["resolved_revision"]):
+        ref_orth_resolved = (reference.get("orth_encoder") or {}).get("resolved_revision") if reference is not None else None
+        if (orth_settings["revision"] not in (orth["requested_revision"], orth["resolved_revision"])
+                and not (ref_orth_resolved is not None and orth["resolved_revision"] == ref_orth_resolved)):
             raise ValueError("Configured orthogonal encoder revision differs from cache")
         if orth.get("representation_layer") is not None:
             raise ValueError("Orthogonal encoder view requires final-layer features")

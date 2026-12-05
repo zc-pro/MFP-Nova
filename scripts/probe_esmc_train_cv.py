@@ -22,7 +22,7 @@ from sklearn.model_selection import GroupKFold
 from mfp_nova.data import PeptideData
 
 # 0-based indices into ESMC hidden_states [36, B, W, 1152]
-CANDIDATE_HS_INDICES = (11, 14, 17, 19, 21, 25, 29, 33, 35)
+CANDIDATE_HS_INDICES = (3, 5, 7, 9, 11, 13, 14, 21)
 LAYER_NAMES = [f"L{idx + 1}" for idx in CANDIDATE_HS_INDICES] + ["emb"]
 
 
@@ -107,7 +107,7 @@ def probe_layers(args):
     stat_dim = 5 * dim
 
     # Blend pairs evaluated on properly per-residue LayerNorm'd features
-    blend_pairs = [("L18", "emb"), ("L20", "emb"), ("L22", "emb"), ("L26", "emb"), ("L18", "L36"), ("L22", "L36")]
+    blend_pairs = [("L10", "L22"), ("L12", "L22"), ("L12", "emb"), ("L15", "L22"), ("L15", "emb")]
     all_specs = LAYER_NAMES + [f"{a}+{b}" for a, b in blend_pairs]
     name_to_pos = {nm: i for i, nm in enumerate(LAYER_NAMES)}
 
