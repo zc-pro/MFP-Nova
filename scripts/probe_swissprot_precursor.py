@@ -22,14 +22,15 @@ import numpy as np
 from mfp_nova.data import PeptideData
 
 SWISSPROT_URLS = (
-    "https://ftp.uniprot.org/pub/databases/uniprot/current_release/"
-    "knowledgebase/complete/uniprot_sprot.fasta.gz",
-    "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/"
-    "knowledgebase/complete/uniprot_sprot.fasta.gz",
+    "https://rest.uniprot.org/uniprotkb/stream?compressed=true&format=fasta&query=reviewed%3Atrue",
+    "https://ftp.ncbi.nlm.nih.gov/blast/db/FASTA/swissprot.gz",
+    "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
+    "https://ftp.expasy.org/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
+    "https://ftp.uniprot.org/pub/databases/uniprot/current_release/knowledgebase/complete/uniprot_sprot.fasta.gz",
 )
 
 
-def download_with_progress(urls, dst_path, timeout=30):
+def download_with_progress(urls, dst_path, timeout=20, min_mb_s=0.15):
     tmp = dst_path.with_suffix(".part")
     last_err = None
     for url in urls:
@@ -42,14 +43,17 @@ def download_with_progress(urls, dst_path, timeout=30):
                 done = 0
                 last_log = t0
                 while True:
-                    chunk = resp.read(1 << 20)
+                    chunk = resp.read(1 << 19)  # 512 KB
                     if not chunk:
                         break
                     out.write(chunk)
                     done += len(chunk)
                     now = time.time()
+                    elapsed = now - t0
+                    rate = done / 1e6 / max(elapsed, 1e-3)
+                    if elapsed > 10.0 and rate < min_mb_s:
+                        raise TimeoutError(f"too slow ({rate:.2f} MB/s < {min_mb_s:.2f} MB/s)")
                     if now - last_log >= 2.0:
-                        rate = done / 1e6 / max(now - t0, 1e-3)
                         pct = f"{done * 100.0 / total:.1f}%" if total else f"{done / 1e6:.1f}MB"
                         print(f"  [Progress] {done / 1e6:.1f} MB ({pct}) | {rate:.2f} MB/s", flush=True)
                         last_log = now
@@ -58,10 +62,10 @@ def download_with_progress(urls, dst_path, timeout=30):
             return
         except Exception as exc:
             last_err = exc
-            print(f"  [Warn] Failed from {url}: {exc}", flush=True)
+            print(f"  [Warn] Skipping {url}: {exc}", flush=True)
             if tmp.exists():
                 tmp.unlink()
-    raise RuntimeError(f"All Swiss-Prot mirrors failed: {last_err}")
+    raise RuntimeError(f"All Swiss-Prot mirrors failed/slow: {last_err}")
 
 _G_PREFIX_MAP = None
 _G_FLANK = 64
@@ -137,7 +141,7 @@ def main():
     fasta_path = Path(args.fasta_gz)
     fasta_path.parent.mkdir(parents=True, exist_ok=True)
     if not fasta_path.exists():
-        download_with_progress(SWISSPROT_URLS, fasta_path, timeout=30)
+        download_with_progress(SWISSPROT_URLS, fasta_path, timeout=20, min_mb_s=0.15)
     else:
         print(f"[Cache] Using existing {fasta_path} ({fasta_path.stat().st_size / 1e6:.1f} MB)", flush=True)
 
