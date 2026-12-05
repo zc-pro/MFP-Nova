@@ -11,6 +11,8 @@ Zero GPU, zero Test access, zero UniProt annotation/header parsing (pure amino a
 import argparse
 import gzip
 import os
+import shutil
+import subprocess
 import time
 import urllib.request
 from collections import defaultdict
@@ -127,10 +129,48 @@ def read_pure_sequences(fasta_gz):
     return seqs
 
 
+def iter_pure_pack_batches(pack_path, batch_size=250_000):
+    """Stream one-sequence-per-line pure AA pack (.txt.zst or .txt.gz) in memory-bounded batches."""
+    p = Path(pack_path)
+    dec_proc = None
+    if p.suffix == ".zst":
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            dec_proc = subprocess.Popen([zstd_bin, "-dc", str(p)], stdout=subprocess.PIPE, text=True, encoding="ascii", errors="ignore", bufsize=1 << 20)
+            stream = dec_proc.stdout
+        else:
+            import zstandard as zstd
+            import io
+            stream = io.TextIOWrapper(zstd.ZstdDecompressor().stream_reader(p.open("rb")), encoding="ascii", errors="ignore")
+    elif p.suffix == ".gz":
+        stream = gzip.open(p, "rt", encoding="ascii", errors="ignore")
+    else:
+        stream = p.open("rt", encoding="ascii", errors="ignore")
+
+    batch = []
+    try:
+        for line in stream:
+            s = line.strip()
+            if len(s) >= 23:
+                batch.append(s)
+                if len(batch) >= batch_size:
+                    yield batch
+                    batch = []
+        if batch:
+            yield batch
+    finally:
+        if dec_proc is not None:
+            dec_proc.stdout.close()
+            dec_proc.wait()
+        else:
+            stream.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="data/therapeutic_2025_v2")
     parser.add_argument("--fasta-gz", default="runs/_cache/uniprot_sprot.fasta.gz")
+    parser.add_argument("--extra-pure-pack", default="", help="Optional pure-AA pack (.txt.zst/.txt.gz, e.g. data/uniref50_pure_seq.txt.zst) to fill unmatched peptides")
     parser.add_argument("--sw-cache", default="runs/_cache/v2_val_train_sw_top64.npz")
     parser.add_argument("--out", default="runs/_cache/v2_swissprot_precursors.npz")
     parser.add_argument("--min-len", type=int, default=8)
@@ -178,6 +218,35 @@ def main():
                     merged[k] = v
             if done_c % workers == 0 or done_c == n_chunks:
                 print(f"  [Scan] {done_c}/{n_chunks} chunks ({time.time() - t0:.1f}s) | hits={len(merged):,}", flush=True)
+
+    if args.extra_pure_pack:
+        ep = Path(args.extra_pure_pack)
+        if not ep.exists():
+            raise FileNotFoundError(f"--extra-pure-pack not found: {ep}")
+        unmatched_map = defaultdict(list)
+        for i, s in enumerate(all_seqs):
+            if len(s) >= args.min_len and i not in merged:
+                unmatched_map[s[:8]].append((i, s, len(s)))
+        unmatched_map = dict(unmatched_map)
+        print(f"[UniRef50] Scanning {ep} for {sum(len(v) for v in unmatched_map.values()):,} remaining unmatched peptides...", flush=True)
+        t1 = time.time()
+        scanned_m = 0
+        with Pool(processes=workers, initializer=_init_worker, initargs=(unmatched_map, args.flank)) as pool:
+            # Feed bounded chunks from streaming batches so RAM stays <1 GB
+            def _subchunks():
+                for batch in iter_pure_pack_batches(ep, batch_size=250_000):
+                    nonlocal scanned_m
+                    scanned_m += len(batch)
+                    step = max(1, len(batch) // workers)
+                    for off in range(0, len(batch), step):
+                        yield batch[off : off + step]
+            for bi, part in enumerate(pool.imap_unordered(_scan_chunk, _subchunks()), 1):
+                for k, v in part.items():
+                    if k not in merged or v[4] > merged[k][4]:
+                        merged[k] = v
+                if bi % (workers * 8) == 0:
+                    print(f"  [UniRef50] ~{scanned_m/1e6:.1f}M seqs ({time.time()-t1:.1f}s) | total_hits={len(merged):,}", flush=True)
+        print(f"[UniRef50] Finished in {time.time()-t1:.1f}s -> total_hits={len(merged):,}", flush=True)
 
     hit_mask = np.zeros(len(all_seqs), dtype=bool)
     for k in merged:
