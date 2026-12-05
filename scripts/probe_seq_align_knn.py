@@ -85,6 +85,7 @@ assert np.array_equal(BLOSUM62, BLOSUM62.T), "BLOSUM62 not symmetric"
 assert np.array_equal(PAM30, PAM30.T), "PAM30 not symmetric"
 
 _C_SOURCE = r"""
+#include <stddef.h>
 #include <stdint.h>
 #include <math.h>
 #ifdef _OPENMP
@@ -207,17 +208,19 @@ def pack_sequences(seq_array, mat):
 def _compile_c_backend():
     if sys.platform == "win32":
         return None
-    gcc = shutil.which("gcc")
-    if not gcc:
+    cc = next((shutil.which(name) for name in ("gcc", "cc", "clang", "x86_64-conda-linux-gnu-gcc") if shutil.which(name)), None)
+    if not cc:
+        print("  [Warn] No C compiler (gcc/cc/clang) found on PATH.", flush=True)
         return None
     h = hashlib.md5(_C_SOURCE.encode("utf-8")).hexdigest()[:10]
     so_path = Path(tempfile.gettempdir()) / f"mfp_sw_gotoh_{h}.so"
     if not so_path.exists():
         c_path = so_path.with_suffix(".c")
         c_path.write_text(_C_SOURCE, encoding="utf-8")
-        cmd = [gcc, "-O3", "-fopenmp", "-march=native", "-shared", "-fPIC", str(c_path), "-o", str(so_path), "-lm"]
+        cmd = [cc, "-O3", "-fopenmp", "-march=native", "-shared", "-fPIC", str(c_path), "-o", str(so_path), "-lm"]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
+            print(f"  [Warn] C compile failed ({cc}): {res.stderr.strip()}", flush=True)
             return None
     lib = ctypes.CDLL(str(so_path))
     lib.sw_topk_batch.argtypes = [
