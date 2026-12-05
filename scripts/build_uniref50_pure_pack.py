@@ -10,6 +10,7 @@ Zero GPU usage, minimal CPU (1-2 threads), safe for overnight `nohup`.
 
 import argparse
 import gzip
+import os
 import shutil
 import subprocess
 import time
@@ -147,9 +148,104 @@ def stream_strip_to_pack(raw_gz, out_dir, min_len=23):
     return out_path
 
 
+def build_from_hf_mirror(out_dir, repo_id="LiteFold/UniRef50", min_len=23):
+    """Download UniRef50 FASTA.zst (or Parquet) shards from hf-mirror.com, strip headers/metadata -> pure AA pack."""
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi(endpoint=os.environ["HF_ENDPOINT"])
+    files = sorted(api.list_repo_files(repo_id=repo_id, repo_type="dataset"))
+    zst_shards = [f for f in files if f.endswith(".fasta.zst")]
+    pq_shards = [f for f in files if f.endswith(".parquet")]
+    zstd_bin = shutil.which("zstd")
+
+    if zst_shards and zstd_bin:
+        shards = zst_shards
+        mode = "fasta_zst"
+    elif pq_shards:
+        shards = pq_shards
+        mode = "parquet"
+    else:
+        raise RuntimeError(f"No supported shards in {repo_id} (zst={len(zst_shards)}, zstd_bin={bool(zstd_bin)}, pq={len(pq_shards)})")
+
+    print(f"[HF-Mirror] {repo_id} ({os.environ['HF_ENDPOINT']}): {len(shards)} {mode} shards", flush=True)
+    if zstd_bin:
+        out_path = out_dir / "uniref50_pure_seq.txt.zst"
+        enc_proc = subprocess.Popen([zstd_bin, "-T2", "-6", "-q", "-o", str(out_path)], stdin=subprocess.PIPE, bufsize=1 << 20)
+        writer, out_fh = enc_proc.stdin, None
+    else:
+        out_path = out_dir / "uniref50_pure_seq.txt.gz"
+        enc_proc, out_fh = None, gzip.open(out_path, "wb", compresslevel=6)
+        writer = out_fh
+
+    tmp_dir = out_dir / "_hf_uniref50_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    kept, total = 0, 0
+    try:
+        for si, fname in enumerate(shards, 1):
+            ts = time.time()
+            local_p = Path(hf_hub_download(repo_id=repo_id, filename=fname, repo_type="dataset", local_dir=str(tmp_dir)))
+            dl_s = max(time.time() - ts, 1e-3)
+            sz_mb = local_p.stat().st_size / 1e6
+            if mode == "fasta_zst":
+                dec = subprocess.Popen([zstd_bin, "-dc", str(local_p)], stdout=subprocess.PIPE, bufsize=1 << 20)
+                buf = []
+                for raw_line in dec.stdout:
+                    if raw_line.startswith(b">"):
+                        if buf:
+                            total += 1
+                            seq = b"".join(buf)
+                            if len(seq) >= min_len:
+                                writer.write(seq + b"\n")
+                                kept += 1
+                            buf.clear()
+                    else:
+                        buf.append(raw_line.strip())
+                if buf:
+                    total += 1
+                    seq = b"".join(buf)
+                    if len(seq) >= min_len:
+                        writer.write(seq + b"\n")
+                        kept += 1
+                dec.stdout.close()
+                dec.wait()
+            else:
+                import pyarrow.parquet as pq
+                tbl = pq.read_table(local_p)
+                col_name = next((c for c in ("sequence", "seq", "text") if c in tbl.column_names), None)
+                if col_name is None:
+                    raise ValueError(f"Cannot find sequence column in {tbl.column_names}")
+                for s in tbl[col_name].to_pylist():
+                    if not s:
+                        continue
+                    total += 1
+                    sb = str(s).strip().upper().encode("ascii", errors="ignore")
+                    if len(sb) >= min_len:
+                        writer.write(sb + b"\n")
+                        kept += 1
+            local_p.unlink(missing_ok=True)
+            print(f"  [Shard {si}/{len(shards)}] {sz_mb:.1f} MB @ {sz_mb/dl_s:.2f} MB/s | total={total/1e6:.2f}M kept={kept/1e6:.2f}M ({time.time()-t0:.0f}s)", flush=True)
+    finally:
+        writer.close()
+        if enc_proc is not None:
+            rc = enc_proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"zstd exited {rc}")
+        if out_fh is not None:
+            out_fh.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    sz_gb = out_path.stat().st_size / 1e9
+    print(f"[Done] {out_path}: {kept:,}/{total:,} pure sequences | {sz_gb:.2f} GB in {time.time()-t0:.1f}s", flush=True)
+    return out_path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", default="runs/_cache")
+    parser.add_argument("--source", choices=("hf", "ftp"), default="hf")
+    parser.add_argument("--hf-repo", default="LiteFold/UniRef50")
     parser.add_argument("--min-len", type=int, default=23)
     parser.add_argument("--keep-raw", action="store_true")
     parser.add_argument("--url", default="", help="Optional fixed mirror URL (skip 6s mirror benchmark)")
@@ -157,6 +253,10 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.source == "hf":
+        build_from_hf_mirror(out_dir, repo_id=args.hf_repo, min_len=args.min_len)
+        return
+
     raw_gz = out_dir / "uniref50.fasta.gz"
 
     if not raw_gz.exists():
