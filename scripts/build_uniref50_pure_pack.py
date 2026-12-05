@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 
 MIRRORS = (
+    "https://hf-mirror.com/datasets/brineylab/uniref50/resolve/main/uniref50.fasta.gz",
+    "https://rest.uniprot.org/uniref/stream?compressed=true&format=fasta&query=identity:0.5",
     "https://ftp.ebi.ac.uk/pub/databases/uniprot/uniref/uniref50/uniref50.fasta.gz",
     "https://ftp.expasy.org/databases/uniprot/uniref/uniref50/uniref50.fasta.gz",
     "https://ftp.uniprot.org/pub/databases/uniprot/uniref/uniref50/uniref50.fasta.gz",
@@ -40,14 +42,20 @@ def pick_fastest_mirror(probe_secs=6):
 
 def download_resumable(url, dst_path):
     part = dst_path.with_suffix(dst_path.suffix + ".part")
+    is_stream = "/stream?" in url
     for attempt in range(1, 31):
         print(f"[Download] Attempt {attempt}/30 -> {part}", flush=True)
-        cmd = [
-            "curl", "-L", "-C", "-", "--fail",
+        cmd = ["curl", "-L"]
+        if not is_stream:
+            cmd.extend(["-C", "-"])
+        elif part.exists():
+            part.unlink()
+        cmd.extend([
+            "--fail",
             "--connect-timeout", "30",
             "--speed-limit", "30000", "--speed-time", "90",
             "-o", str(part), url,
-        ]
+        ])
         res = subprocess.run(cmd)
         if res.returncode == 0 and part.exists() and part.stat().st_size > 1_000_000_000:
             part.replace(dst_path)
