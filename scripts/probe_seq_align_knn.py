@@ -1,14 +1,20 @@
-"""Fast-Kill CPU Probe: Pure Raw-Sequence Local Alignment kNN (Smith-Waterman PAM30 & BLOSUM62).
+"""Fast-Kill CPU Probe (v2): Multi-View Raw-Sequence Alignment kNN + Cluster/Chem Reweighting + Dual-Task S1.
 
 Zero GPU usage, zero model retraining, zero Test access.
-1. Computes exact Gotoh affine-gap Smith-Waterman (PAM30 & BLOSUM62) for Val (8,529) x Train (39,455)
-   using auto-selected CPU backend: C OpenMP (Linux gcc -O3 -fopenmp) -> Numba parallel -> error.
-2. Evaluates standalone Pure-Alignment kNN on fine39 (v2 Val): Macro-AP, Tail18-AP, Micro-AP, Top-1, 5-Fold OOF StructEJ.
-3. If --run-dir exists, evaluates strict 5-Fold Cluster OOF similarity-gated LLR residual fusion
-   onto existing PLM logits (both pure fine39 StructEJ and S1 Exact Mutex major15+fine39).
+1. Reuses existing PAM30_sw + BLOSUM62_sw Top-64 cache (runs/_cache/v2_val_train_sw_top64.npz).
+2. Computes 2 orthogonal raw-sequence alignment views via C OpenMP / Numba (~50s CPU total):
+   - BLOSUM62_nw : Exact Gotoh Global Needleman-Wunsch (full-length homology, penalizes overhangs)
+   - BioPhys_sw  : Biophysical Amphipathic Matrix SW (charge/hydrophobic periodicity for <0.50 AMP/CPP)
+3. Runs strict 5-Fold Cluster OOF ablations (every hyperparameter fitted strictly inside fold `tr`):
+   - A. Channel & Kernel ablation (fixed a0/tau scaling, BLOSUM62_sw / PAM30_sw / BLOSUM62_nw / BioPhys_sw)
+   - B. Cluster-Deduplicated / Inverse-Cluster-Size voting (stops giant Train clusters drowning minority hits)
+   - C. Chemistry/Chirality match reweighting (real_mod + D-AA, targeting GZ & D-AA)
+   - D. Calibrated Log-Odds vs Gated LLR fusion + Dual-Task major15 Align-kNN + S1 ExactMutex
+   - E. Confidence-Adaptive 2D Gate (s_max + PLM uncertainty)
 """
 
 import argparse
+import csv
 import ctypes
 import hashlib
 import os
@@ -29,11 +35,9 @@ from mfp_nova.multimodal import function_projection, label_statistics
 from probe_stage2b_offline import cluster_folds, fit_prior_aware_bce, logit, sample_jaccard, sigmoid
 from probe_stage5_b0 import fit_pair_and_card_grid
 
-# Official NCBI amino acid order (20 standard residues)
 NCBI_AA = "ARNDCQEGHILKMFPSTWYV"
 AA_TO_IDX = {aa: i for i, aa in enumerate(NCBI_AA)}
 
-# Official NCBI BLOSUM62 (20x20, ARNDCQEGHILKMFPSTWYV), standard gap open=11, extend=1
 BLOSUM62 = np.array([
     [ 4,-1,-2,-2, 0,-1,-1, 0,-2,-1,-1,-1,-1,-2,-1, 1, 0,-3,-2, 0],
     [-1, 5, 0,-2,-3, 1, 0,-2, 0,-3,-2, 2,-1,-3,-2,-1,-1,-3,-2,-3],
@@ -57,7 +61,6 @@ BLOSUM62 = np.array([
     [ 0,-3,-3,-3,-1,-2,-2,-3,-3, 3, 1,-2, 1,-1,-2,-2, 0,-3,-1, 4],
 ], dtype=np.int16)
 
-# Official NCBI PAM30 (20x20, ARNDCQEGHILKMFPSTWYV), blastp-short standard gap open=9, extend=1
 PAM30 = np.array([
     [ 6,-7,-4,-3,-6,-4,-2,-2,-7,-5,-6,-7,-5,-8,-2, 0,-1,-13,-8,-2],
     [-7, 8,-6,-10,-8,-2,-9,-9,-2,-5,-8, 0,-4,-9,-4,-3,-6,-2,-10,-8],
@@ -81,8 +84,41 @@ PAM30 = np.array([
     [-2,-8,-8,-8,-6,-7,-6,-5,-6, 2,-2,-9,-1,-8,-6,-6,-3,-15,-7, 7],
 ], dtype=np.int16)
 
-assert np.array_equal(BLOSUM62, BLOSUM62.T), "BLOSUM62 not symmetric"
-assert np.array_equal(PAM30, PAM30.T), "PAM30 not symmetric"
+
+def build_biophys_matrix():
+    """Biophysical amphipathic substitution matrix (charge/hydrophobic periodicity for AMP/CPP)."""
+    # Groups: 0=Pos(K,R), 1=His(H), 2=Neg(D,E), 3=Aliph(I,L,V,M), 4=Arom(F,W,Y), 5=Small(A), 6=Polar(S,T,N,Q), 7=Cys(C), 8=Gly(G), 9=Pro(P)
+    grp_map = {
+        "K": 0, "R": 0, "H": 1, "D": 2, "E": 2,
+        "I": 3, "L": 3, "V": 3, "M": 3, "F": 4, "W": 4, "Y": 4,
+        "A": 5, "S": 6, "T": 6, "N": 6, "Q": 6, "C": 7, "G": 8, "P": 9,
+    }
+    # 10x10 biophysical group similarity
+    gmat = np.array([
+        # Pos His Neg Ali Aro Ala Pol Cys Gly Pro
+        [  5,  3, -6, -4, -3, -2,  0, -4, -3, -3],  # Pos (K,R)
+        [  3,  6, -2, -3,  0, -2,  1, -3, -2, -3],  # His (H)
+        [ -6, -2,  5, -4, -4, -2,  0, -4, -2, -2],  # Neg (D,E)
+        [ -4, -3, -4,  4,  2,  2, -2,  0, -3, -3],  # Ali (I,L,V,M)
+        [ -3,  0, -4,  2,  5, -1, -2, -2, -4, -4],  # Aro (F,W,Y)
+        [ -2, -2, -2,  2, -1,  4,  1, -1,  0, -1],  # Ala (A)
+        [  0,  1,  0, -2, -2,  1,  3, -2, -1, -2],  # Pol (S,T,N,Q)
+        [ -4, -3, -4,  0, -2, -1, -2,  9, -3, -4],  # Cys (C)
+        [ -3, -2, -2, -3, -4,  0, -1, -3,  6, -2],  # Gly (G)
+        [ -3, -3, -2, -3, -4, -1, -2, -4, -2,  7],  # Pro (P)
+    ], dtype=np.int16)
+    mat = np.zeros((20, 20), dtype=np.int16)
+    for i, a in enumerate(NCBI_AA):
+        for j, b in enumerate(NCBI_AA):
+            s = gmat[grp_map[a], grp_map[b]]
+            if i == j:
+                s = max(s + 1, s)  # slight exact-residue preference
+            mat[i, j] = s
+    return mat
+
+
+BIOPHYS = build_biophys_matrix()
+assert np.array_equal(BLOSUM62, BLOSUM62.T) and np.array_equal(PAM30, PAM30.T) and np.array_equal(BIOPHYS, BIOPHYS.T)
 
 _C_SOURCE = r"""
 #include <stddef.h>
@@ -93,34 +129,23 @@ _C_SOURCE = r"""
 #endif
 
 static inline int sw_gotoh(
-    const int8_t *q, int lq,
-    const int8_t *t, int lt,
-    const int16_t *mat,
-    int go, int ge
+    const int8_t *q, int lq, const int8_t *t, int lt,
+    const int16_t *mat, int go, int ge
 ) {
-    int H[128];
-    int E[128];
-    for (int j = 0; j <= lt; ++j) {
-        H[j] = 0;
-        E[j] = -1000000;
-    }
+    int H[128], E[128];
+    for (int j = 0; j <= lt; ++j) { H[j] = 0; E[j] = -1000000; }
     int best = 0;
     for (int i = 0; i < lq; ++i) {
         const int16_t *row = mat + ((int)q[i]) * 20;
-        int prev_diag = 0;
-        int F = -1000000;
+        int prev_diag = 0, F = -1000000;
         for (int j = 1; j <= lt; ++j) {
             int hj_prev = H[j];
             int sub = prev_diag + (int)row[t[j - 1]];
-            int e_open = hj_prev - go;
-            int e_ext = E[j] - ge;
+            int e_open = hj_prev - go, e_ext = E[j] - ge;
             int e_val = (e_open > e_ext) ? e_open : e_ext;
             E[j] = e_val;
-
-            int f_open = H[j - 1] - go;
-            int f_ext = F - ge;
+            int f_open = H[j - 1] - go, f_ext = F - ge;
             F = (f_open > f_ext) ? f_open : f_ext;
-
             int h = sub;
             if (e_val > h) h = e_val;
             if (F > h) h = F;
@@ -131,6 +156,39 @@ static inline int sw_gotoh(
         }
     }
     return best;
+}
+
+static inline int nw_gotoh(
+    const int8_t *q, int lq, const int8_t *t, int lt,
+    const int16_t *mat, int go, int ge
+) {
+    int H[128], E[128];
+    H[0] = 0; E[0] = -1000000;
+    for (int j = 1; j <= lt; ++j) {
+        H[j] = -(go + (j - 1) * ge);
+        E[j] = -1000000;
+    }
+    for (int i = 0; i < lq; ++i) {
+        const int16_t *row = mat + ((int)q[i]) * 20;
+        int prev_diag = H[0];
+        H[0] = -(go + i * ge);
+        int F = -1000000;
+        for (int j = 1; j <= lt; ++j) {
+            int hj_prev = H[j];
+            int sub = prev_diag + (int)row[t[j - 1]];
+            int e_open = hj_prev - go, e_ext = E[j] - ge;
+            int e_val = (e_open > e_ext) ? e_open : e_ext;
+            E[j] = e_val;
+            int f_open = H[j - 1] - go, f_ext = F - ge;
+            F = (f_open > f_ext) ? f_open : f_ext;
+            int h = sub;
+            if (e_val > h) h = e_val;
+            if (F > h) h = F;
+            prev_diag = hj_prev;
+            H[j] = h;
+        }
+    }
+    return H[lt];
 }
 
 static inline void insert_topk(int32_t *idx_buf, float *sc_buf, int k, int32_t cand_i, float cand_s) {
@@ -145,10 +203,10 @@ static inline void insert_topk(int32_t *idx_buf, float *sc_buf, int k, int32_t c
     idx_buf[pos] = cand_i;
 }
 
-void sw_topk_batch(
+void align_topk_batch(
     const int8_t *q_seqs, const int32_t *q_off, const int32_t *q_len, const float *q_self, int nq,
     const int8_t *t_seqs, const int32_t *t_off, const int32_t *t_len, const float *t_self, int nt,
-    const int16_t *mat, int go, int ge, int top_k,
+    const int16_t *mat, int go, int ge, int top_k, int is_global,
     int32_t *out_sym_idx, float *out_sym_sc,
     int32_t *out_qn_idx, float *out_qn_sc
 ) {
@@ -166,12 +224,14 @@ void sw_topk_batch(
         float   *qs_b = out_qn_sc  + (size_t)qi * top_k;
 
         for (int k = 0; k < top_k; ++k) {
-            si[k] = -1; ss[k] = -1.0f;
-            qi_b[k] = -1; qs_b[k] = -1.0f;
+            si[k] = -1; ss[k] = -1e9f;
+            qi_b[k] = -1; qs_b[k] = -1e9f;
         }
         for (int ti = 0; ti < nt; ++ti) {
-            int raw = sw_gotoh(q, lq, t_seqs + t_off[ti], t_len[ti], mat, go, ge);
-            if (raw <= 0) continue;
+            int raw = is_global
+                ? nw_gotoh(q, lq, t_seqs + t_off[ti], t_len[ti], mat, go, ge)
+                : sw_gotoh(q, lq, t_seqs + t_off[ti], t_len[ti], mat, go, ge);
+            if (!is_global && raw <= 0) continue;
             float fraw = (float)raw;
             float s_qn = fraw * inv_sq;
             float s_sym = fraw * inv_sqrt_sq / sqrtf(t_self[ti]);
@@ -184,7 +244,6 @@ void sw_topk_batch(
 
 
 def pack_sequences(seq_array, mat):
-    """Pack uppercase amino acid strings into flat int8 array + offsets + self scores."""
     seqs, offs, lens, self_sc = [], [], [], []
     cur = 0
     diag = np.diag(mat).astype(np.float32)
@@ -208,12 +267,11 @@ def pack_sequences(seq_array, mat):
 def _compile_c_backend():
     if sys.platform == "win32":
         return None
-    cc = next((shutil.which(name) for name in ("gcc", "cc", "clang", "x86_64-conda-linux-gnu-gcc") if shutil.which(name)), None)
+    cc = next((shutil.which(n) for n in ("gcc", "cc", "clang", "x86_64-conda-linux-gnu-gcc") if shutil.which(n)), None)
     if not cc:
-        print("  [Warn] No C compiler (gcc/cc/clang) found on PATH.", flush=True)
         return None
     h = hashlib.md5(_C_SOURCE.encode("utf-8")).hexdigest()[:10]
-    so_path = Path(tempfile.gettempdir()) / f"mfp_sw_gotoh_{h}.so"
+    so_path = Path(tempfile.gettempdir()) / f"mfp_align_gotoh_{h}.so"
     if not so_path.exists():
         c_path = so_path.with_suffix(".c")
         c_path.write_text(_C_SOURCE, encoding="utf-8")
@@ -223,99 +281,119 @@ def _compile_c_backend():
             print(f"  [Warn] C compile failed ({cc}): {res.stderr.strip()}", flush=True)
             return None
     lib = ctypes.CDLL(str(so_path))
-    lib.sw_topk_batch.argtypes = [
+    lib.align_topk_batch.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
     return lib
 
 
-def run_sw_topk(q_seqs_str, t_seqs_str, mat, gap_open, gap_extend, top_k=64, threads=0):
-    """Exact Gotoh affine-gap Smith-Waterman Top-K (sym-norm & query-norm)."""
-    # NCBI blastp convention: length-1 gap costs gap_open + gap_extend
-    go = int(gap_open + gap_extend)
-    ge = int(gap_extend)
+def run_align_topk(q_seqs_str, t_seqs_str, mat, gap_open, gap_extend, top_k=64, is_global=False, threads=0):
+    go, ge = int(gap_open + gap_extend), int(gap_extend)
     q_s, q_o, q_l, q_self = pack_sequences(q_seqs_str, mat)
     t_s, t_o, t_l, t_self = pack_sequences(t_seqs_str, mat)
     nq, nt = len(q_l), len(t_l)
     sym_idx = np.full((nq, top_k), -1, dtype=np.int32)
-    sym_sc = np.full((nq, top_k), -1.0, dtype=np.float32)
+    sym_sc = np.full((nq, top_k), -1e9, dtype=np.float32)
     qn_idx = np.full((nq, top_k), -1, dtype=np.int32)
-    qn_sc = np.full((nq, top_k), -1.0, dtype=np.float32)
-
+    qn_sc = np.full((nq, top_k), -1e9, dtype=np.float32)
     if threads > 0:
         os.environ["OMP_NUM_THREADS"] = str(threads)
 
     lib = _compile_c_backend()
     if lib is not None:
-        print(f"  [Backend] C OpenMP (gcc -O3 -fopenmp, nq={nq}, nt={nt}, top_k={top_k})", flush=True)
+        mode = "NW-Global" if is_global else "SW-Local"
+        print(f"  [Backend] C OpenMP {mode} (nq={nq}, nt={nt}, top_k={top_k})", flush=True)
         t0 = time.time()
         mat_c = np.ascontiguousarray(mat, dtype=np.int16)
-        lib.sw_topk_batch(
+        lib.align_topk_batch(
             q_s.ctypes.data, q_o.ctypes.data, q_l.ctypes.data, q_self.ctypes.data, nq,
             t_s.ctypes.data, t_o.ctypes.data, t_l.ctypes.data, t_self.ctypes.data, nt,
-            mat_c.ctypes.data, go, ge, top_k,
+            mat_c.ctypes.data, go, ge, top_k, 1 if is_global else 0,
             sym_idx.ctypes.data, sym_sc.ctypes.data, qn_idx.ctypes.data, qn_sc.ctypes.data,
         )
         print(f"  [Done] C OpenMP finished in {time.time() - t0:.1f}s", flush=True)
         return sym_idx, sym_sc, qn_idx, qn_sc
 
-    # Fallback: Numba parallel CPU (Windows local or systems without gcc)
     from numba import njit, prange, set_num_threads
     if threads > 0:
         set_num_threads(threads)
-    print(f"  [Backend] Numba parallel CPU (nq={nq}, nt={nt}, top_k={top_k})", flush=True)
+    mode = "NW-Global" if is_global else "SW-Local"
+    print(f"  [Backend] Numba {mode} (nq={nq}, nt={nt}, top_k={top_k})", flush=True)
 
     @njit(parallel=True, fastmath=False)
-    def _numba_sw(q_s, q_o, q_l, q_self, t_s, t_o, t_l, t_self, mat_2d, go_c, ge_c, k_val,
-                  o_si, o_ss, o_qi, o_qs):
-        n_q = len(q_l)
-        n_t = len(t_l)
+    def _numba_align(q_s, q_o, q_l, q_self, t_s, t_o, t_l, t_self, mat_2d, go_c, ge_c, k_val, glob,
+                     o_si, o_ss, o_qi, o_qs):
+        n_q, n_t = len(q_l), len(t_l)
         for qi in prange(n_q):
-            qo = q_o[qi]
-            lq = q_l[qi]
-            sq = q_self[qi]
+            qo, lq, sq = q_o[qi], q_l[qi], q_self[qi]
             inv_sq = 1.0 / sq if sq > 0.0 else 0.0
             inv_sqrt_sq = 1.0 / np.sqrt(sq) if sq > 0.0 else 0.0
             H = np.zeros(128, dtype=np.int32)
             E = np.zeros(128, dtype=np.int32)
             for ti in range(n_t):
-                to = t_o[ti]
-                lt = t_l[ti]
-                for j in range(lt + 1):
-                    H[j] = 0
-                    E[j] = -1000000
-                best = 0
-                for i in range(lq):
-                    q_aa = q_s[qo + i]
-                    prev_diag = 0
-                    F = -1000000
+                to, lt = t_o[ti], t_l[ti]
+                if glob == 1:
+                    H[0] = 0
+                    E[0] = -1000000
                     for j in range(1, lt + 1):
-                        hj_prev = H[j]
-                        sub = prev_diag + int(mat_2d[q_aa, t_s[to + j - 1]])
-                        e_open = hj_prev - go_c
-                        e_ext = E[j] - ge_c
-                        e_val = e_open if e_open > e_ext else e_ext
-                        E[j] = e_val
-                        f_open = H[j - 1] - go_c
-                        f_ext = F - ge_c
-                        F = f_open if f_open > f_ext else f_ext
-                        h = sub
-                        if e_val > h:
-                            h = e_val
-                        if F > h:
-                            h = F
-                        if h < 0:
-                            h = 0
-                        prev_diag = hj_prev
-                        H[j] = h
-                        if h > best:
-                            best = h
-                if best <= 0:
-                    continue
-                fraw = np.float32(best)
+                        H[j] = -(go_c + (j - 1) * ge_c)
+                        E[j] = -1000000
+                    for i in range(lq):
+                        q_aa = q_s[qo + i]
+                        prev_diag = H[0]
+                        H[0] = -(go_c + i * ge_c)
+                        F = -1000000
+                        for j in range(1, lt + 1):
+                            hj_prev = H[j]
+                            sub = prev_diag + int(mat_2d[q_aa, t_s[to + j - 1]])
+                            e_open, e_ext = hj_prev - go_c, E[j] - ge_c
+                            e_val = e_open if e_open > e_ext else e_ext
+                            E[j] = e_val
+                            f_open, f_ext = H[j - 1] - go_c, F - ge_c
+                            F = f_open if f_open > f_ext else f_ext
+                            h = sub
+                            if e_val > h:
+                                h = e_val
+                            if F > h:
+                                h = F
+                            prev_diag = hj_prev
+                            H[j] = h
+                    raw = H[lt]
+                else:
+                    for j in range(lt + 1):
+                        H[j] = 0
+                        E[j] = -1000000
+                    best = 0
+                    for i in range(lq):
+                        q_aa = q_s[qo + i]
+                        prev_diag = 0
+                        F = -1000000
+                        for j in range(1, lt + 1):
+                            hj_prev = H[j]
+                            sub = prev_diag + int(mat_2d[q_aa, t_s[to + j - 1]])
+                            e_open, e_ext = hj_prev - go_c, E[j] - ge_c
+                            e_val = e_open if e_open > e_ext else e_ext
+                            E[j] = e_val
+                            f_open, f_ext = H[j - 1] - go_c, F - ge_c
+                            F = f_open if f_open > f_ext else f_ext
+                            h = sub
+                            if e_val > h:
+                                h = e_val
+                            if F > h:
+                                h = F
+                            if h < 0:
+                                h = 0
+                            prev_diag = hj_prev
+                            H[j] = h
+                            if h > best:
+                                best = h
+                    raw = best
+                    if raw <= 0:
+                        continue
+                fraw = np.float32(raw)
                 s_qn = fraw * np.float32(inv_sq)
                 s_sym = fraw * np.float32(inv_sqrt_sq) / np.sqrt(t_self[ti])
                 if s_sym > o_ss[qi, k_val - 1]:
@@ -336,21 +414,67 @@ def run_sw_topk(q_seqs_str, t_seqs_str, mat, gap_open, gap_extend, top_k=64, thr
                     o_qi[qi, pos] = ti
 
     t0 = time.time()
-    _numba_sw(q_s, q_o, q_l, q_self, t_s, t_o, t_l, t_self, mat, go, ge, top_k,
-              sym_idx, sym_sc, qn_idx, qn_sc)
+    _numba_align(q_s, q_o, q_l, q_self, t_s, t_o, t_l, t_self, mat, go, ge, top_k, 1 if is_global else 0,
+                 sym_idx, sym_sc, qn_idx, qn_sc)
     print(f"  [Done] Numba finished in {time.time() - t0:.1f}s", flush=True)
     return sym_idx, sym_sc, qn_idx, qn_sc
 
 
-def knn_probabilities(nbr_idx, nbr_sc, y_train, prior, top_k=32, tau=12.0, alpha0=1.0, min_score=0.0):
-    """Compute kernel-weighted posterior probabilities P_knn(y_c=1 | q) with prior smoothing."""
+def read_real_mod_flags(data_root, row_ids):
+    """Fast load of boolean has_real_mod (experimental N/C-term, PTM, cyclic) aligned to row_ids."""
+    rec_path = Path(data_root) / "records.csv"
+    mod_by_row = {}
+    with rec_path.open(encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            has_m = False
+            for k in ("N-terminal modification", "C-terminal modification", "Post translation modifications"):
+                v = r[k].strip().lower()
+                if v not in ("", "nan", "nd", "none"):
+                    has_m = True
+                    break
+            if not has_m:
+                parts = r["HELM notation"].split("$")
+                if len(parts) > 1 and parts[1].strip():
+                    has_m = True
+            mod_by_row[int(r["row_id"])] = has_m
+    return np.array([mod_by_row[int(rid)] for rid in row_ids], dtype=bool)
+
+
+def knn_probabilities(
+    nbr_idx, nbr_sc, y_train, prior, top_k=16, tau=12.0, alpha0=0.05,
+    cl_tr=None, cluster_mode="none",
+    mod_q=None, mod_t=None, beta_mod=0.0,
+    d_q=None, d_t=None, beta_d=0.0,
+):
+    """Kernel-weighted posterior P_knn(y_c=1 | q) with optional cluster dedup & chemistry reweighting."""
     idx = nbr_idx[:, :top_k]
-    sc = nbr_sc[:, :top_k].astype(np.float64)
-    valid = (idx >= 0) & (sc >= float(min_score))
+    sc = np.clip(nbr_sc[:, :top_k].astype(np.float64), -2.0, 1.0)
+    valid = (idx >= 0) & (sc > -1e5)
     safe_idx = np.where(valid, idx, 0)
-    # Shift by per-row max valid score for numerical stability, scaled by exp(tau * (sc - 1.0))
-    w = np.where(valid, np.exp(float(tau) * (sc - 1.0)), 0.0)  # (N, K), in (0, 1]
-    y_nbr = y_train[safe_idx].astype(np.float64)  # (N, K, C)
+    w = np.where(valid, np.exp(float(tau) * (sc - 1.0)), 0.0)
+
+    if cluster_mode == "dedup" and cl_tr is not None:
+        # Keep only the highest-scoring hit per Train cluster_id per query
+        nbr_cl = cl_tr[safe_idx]  # (N, K)
+        # nbr_cl[:, j] == nbr_cl[:, :j] -> duplicate
+        dup = np.zeros_like(valid)
+        for j in range(1, top_k):
+            dup[:, j] = (nbr_cl[:, :j] == nbr_cl[:, j:j + 1]).any(axis=1)
+        w = np.where(dup, 0.0, w)
+    elif cluster_mode == "inv_count" and cl_tr is not None:
+        # Split weight equally among hits from the same Train cluster inside top-K
+        nbr_cl = cl_tr[safe_idx]
+        same_cnt = (nbr_cl[:, :, None] == nbr_cl[:, None, :]).sum(axis=2).astype(np.float64)
+        w = w / np.maximum(same_cnt, 1.0)
+
+    if float(beta_mod) != 0.0 and mod_q is not None and mod_t is not None:
+        same_m = (mod_q[:, None] == mod_t[safe_idx]).astype(np.float64)
+        w = w * np.exp(float(beta_mod) * (same_m - 0.5))
+    if float(beta_d) != 0.0 and d_q is not None and d_t is not None:
+        same_d = (d_q[:, None] == d_t[safe_idx]).astype(np.float64)
+        w = w * np.exp(float(beta_d) * (same_d - 0.5))
+
+    y_nbr = y_train[safe_idx].astype(np.float64)
     num = np.einsum("nk,nkc->nc", w, y_nbr) + float(alpha0) * prior[None, :]
     den = w.sum(axis=1, keepdims=True) + float(alpha0)
     return np.clip(num / np.maximum(den, 1e-12), 1e-6, 1.0 - 1e-6)
@@ -360,15 +484,15 @@ def eval_ranking(y_true, probs, tail_mask):
     y = np.asarray(y_true, dtype=bool)
     p = np.asarray(probs, dtype=np.float64)
     aps = np.array([average_precision_score(y[:, c], p[:, c]) if y[:, c].any() else np.nan for c in range(y.shape[1])])
-    macro_ap = float(np.nanmean(aps)) * 100.0
-    tail_ap = float(np.nanmean(aps[tail_mask])) * 100.0
-    micro_ap = float(average_precision_score(y.ravel(), p.ravel())) * 100.0
-    top1 = float(y[np.arange(len(y)), p.argmax(axis=1)].mean()) * 100.0
-    return macro_ap, tail_ap, micro_ap, top1
+    return (
+        float(np.nanmean(aps)) * 100.0,
+        float(np.nanmean(aps[tail_mask])) * 100.0,
+        float(average_precision_score(y.ravel(), p.ravel())) * 100.0,
+        float(y[np.arange(len(y)), p.argmax(axis=1)].mean()) * 100.0,
+    )
 
 
 def mutex_implied_axis_logits(cal_logits_39, proj_39x15, labels39):
-    """Exact Boltzmann mutex-consistent implied axis logit log(exp(z_unk) + prod(1+exp(z_sub)) - 1)."""
     z = np.asarray(cal_logits_39, dtype=np.float64)
     n, a = z.shape[0], proj_39x15.shape[1]
     out = np.zeros((n, a), dtype=np.float64)
@@ -379,20 +503,14 @@ def mutex_implied_axis_logits(cal_logits_39, proj_39x15, labels39):
             continue
         unk = [c for c in cols if labels39[c].endswith("__unknown")]
         sub = [c for c in cols if not labels39[c].endswith("__unknown")]
-        # log(prod(1 + exp(z_c))) = sum(softplus(z_c))
         log_prod = np.sum(np.logaddexp(0.0, z[:, sub]), axis=1)
-        # log(prod(1 + exp(z_c)) - 1) = log_prod + log(1 - exp(-log_prod))
         log_sub_any = log_prod + np.log(np.maximum(1.0 - np.exp(-np.maximum(log_prod, 1e-12)), 1e-12))
-        if unk:
-            out[:, ax] = np.logaddexp(z[:, unk[0]], log_sub_any)
-        else:
-            out[:, ax] = log_sub_any
+        out[:, ax] = np.logaddexp(z[:, unk[0]], log_sub_any) if unk else log_sub_any
     return out
 
 
 def s1_axis_pot_decode(cal_logits_39, delta_15, proj_39x15, top_m=8, mutex_matrix=None,
                        pair_matrix=None, pair_weight=0.0, card_bias=0.0, gamma_s1=0.0):
-    """Exact S1 Factor-Graph Axis-Indicator Potential Expected Jaccard Decoder."""
     probs = sigmoid(cal_logits_39)
     n, c = probs.shape
     m = min(int(top_m), c)
@@ -412,7 +530,7 @@ def s1_axis_pot_decode(cal_logits_39, delta_15, proj_39x15, top_m=8, mutex_matri
     use_pair = pair_mat is not None and float(pair_weight) != 0.0
     pair_in_s = np.triu(states[:, :, None] * states[:, None, :], k=1) if (mutex is not None or use_pair) else None
     pair_in_c = pair_in_s[1:] if pair_in_s is not None else None
-    label_axis = np.argmax(proj_39x15, axis=1)  # (39,)
+    label_axis = np.argmax(proj_39x15, axis=1)
     use_s1 = delta_15 is not None and float(gamma_s1) != 0.0
 
     pred = np.zeros((n, c), dtype=bool)
@@ -426,9 +544,7 @@ def s1_axis_pot_decode(cal_logits_39, delta_15, proj_39x15, top_m=8, mutex_matri
             sub_p = pair_mat[idx_b[:, :, None], idx_b[:, None, :]]
             energy += float(pair_weight) * np.einsum("bmn,smn->bs", sub_p, pair_in_s)
         if use_s1:
-            # axis indicator I[S \cap a != empty] for each state s
-            ax_b = label_axis[idx_b]  # (B, M)
-            # One-hot (B, M, 15) -> (B, 256, 15) indicator > 0
+            ax_b = label_axis[idx_b]
             ax_oh = np.eye(proj_39x15.shape[1], dtype=np.float32)[ax_b]
             active_ax = (np.einsum("sm,bma->bsa", states, ax_oh) > 0.5).astype(np.float32)
             energy += float(gamma_s1) * np.einsum("bsa,ba->bs", active_ax, delta_15[start:end].astype(np.float32))
@@ -451,19 +567,19 @@ def s1_axis_pot_decode(cal_logits_39, delta_15, proj_39x15, top_m=8, mutex_matri
     return pred
 
 
-def print_row(name, y_val, pred, clusters_val, labels, s_max=None):
+def print_row(name, y_val, pred, clusters_val, labels, s_max=None, d_va=None):
     no1272 = clusters_val != 1272
     j_all = sample_jaccard(y_val, pred)
     j_no = sample_jaccard(y_val[no1272], pred[no1272])
     bio = partial_label_bio_eval(y_val, pred, labels)
     extra = ""
     if s_max is not None:
-        b1 = s_max < 0.50
-        b2 = (s_max >= 0.50) & (s_max < 0.70)
-        b3 = s_max >= 0.70
+        b1, b2, b3 = s_max < 0.50, (s_max >= 0.50) & (s_max < 0.70), s_max >= 0.70
         extra = (f" | <0.5={sample_jaccard(y_val[b1], pred[b1]):5.2f}%"
                  f" 0.5-0.7={sample_jaccard(y_val[b2], pred[b2]):5.2f}%"
                  f" >=0.7={sample_jaccard(y_val[b3], pred[b3]):5.2f}%")
+    if d_va is not None and d_va.any():
+        extra += f" | DAA={sample_jaccard(y_val[d_va], pred[d_va]):5.2f}%"
     print(
         f"  {name:34s} | Full={j_all:7.4f}% | No1272={j_no:7.4f}% | "
         f"BioAx={bio['bio_axis_jaccard_pct']:6.2f}% | Part={bio['partial_label_jaccard_pct']:6.2f}% | "
@@ -490,9 +606,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="data/therapeutic_2025_v2")
     parser.add_argument("--cache", default="runs/_cache/v2_val_train_sw_top64.npz")
+    parser.add_argument("--extra-cache", default="runs/_cache/v2_val_train_align_extra_top64.npz")
     parser.add_argument("--run-dir", default="runs/v2_final_3seed_cos65_20261204_110739")
-    parser.add_argument("--extra-val-npz", nargs="*", default=[],
-                        help="Optional additional fine39 best_validation.npz paths to blend into PLM baseline")
+    parser.add_argument("--extra-val-npz", nargs="*", default=[])
+    parser.add_argument("--extra-m15-npz", nargs="*", default=[])
     parser.add_argument("--top-k", type=int, default=64)
     parser.add_argument("--threads", type=int, default=0)
     args = parser.parse_args()
@@ -502,8 +619,13 @@ def main():
     labels39 = list(f39.labels)
     y_tr = f39.y[tr39].astype(bool)
     y_va = f39.y[va39].astype(bool)
-    cl_va = np.asarray(f39.clusters[va39])
+    cl_tr = np.asarray(f39.clusters[tr39], dtype=np.int64)
+    cl_va = np.asarray(f39.clusters[va39], dtype=np.int64)
     rid_tr, rid_va = f39.rows[tr39], f39.rows[va39]
+    d_tr = np.asarray(f39.d_mask[tr39]).any(axis=1)
+    d_va = np.asarray(f39.d_mask[va39]).any(axis=1)
+    mod_tr = read_real_mod_flags(args.data_root, rid_tr)
+    mod_va = read_real_mod_flags(args.data_root, rid_va)
 
     pos_cnt = y_tr.sum(axis=0)
     tail_mask = pos_cnt < 200
@@ -514,89 +636,110 @@ def main():
     pair39 = compute_train_pair_coupling(f39.y[tr39], mutex_matrix=mutex39, smoothing=25.0, clip=4.0)
     proj39 = np.asarray(function_projection(labels39, "fine39"), dtype=bool)
 
+    # Load or compute base SW cache (PAM30 + BLOSUM62)
     cache_path = Path(args.cache)
     if cache_path.exists():
-        print(f"[Cache] Loading {cache_path}", flush=True)
+        print(f"[Cache 1/2] Loading {cache_path}", flush=True)
         z = np.load(cache_path, allow_pickle=False)
         if not np.array_equal(z["rid_va"], rid_va) or not np.array_equal(z["rid_tr"], rid_tr):
-            raise ValueError("Alignment cache row_id mismatch; delete cache and recompute")
+            raise ValueError("Base alignment cache row_id mismatch")
         pam_si, pam_ss = z["pam_sym_idx"], z["pam_sym_sc"]
-        pam_qi, pam_qs = z["pam_qn_idx"], z["pam_qn_sc"]
         blo_si, blo_ss = z["blo_sym_idx"], z["blo_sym_sc"]
-        blo_qi, blo_qs = z["blo_qn_idx"], z["blo_qn_sc"]
     else:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        q_seqs = f39.sequences[va39]
-        t_seqs = f39.sequences[tr39]
-        print(f"[Step 1/2] Exact Smith-Waterman PAM30 (go=9, ge=1) Val({len(q_seqs)}) x Train({len(t_seqs)})...", flush=True)
-        pam_si, pam_ss, pam_qi, pam_qs = run_sw_topk(q_seqs, t_seqs, PAM30, 9, 1, top_k=args.top_k, threads=args.threads)
-        print(f"[Step 2/2] Exact Smith-Waterman BLOSUM62 (go=11, ge=1) Val({len(q_seqs)}) x Train({len(t_seqs)})...", flush=True)
-        blo_si, blo_ss, blo_qi, blo_qs = run_sw_topk(q_seqs, t_seqs, BLOSUM62, 11, 1, top_k=args.top_k, threads=args.threads)
+        q_seqs, t_seqs = f39.sequences[va39], f39.sequences[tr39]
+        pam_si, pam_ss, pam_qi, pam_qs = run_align_topk(q_seqs, t_seqs, PAM30, 9, 1, args.top_k, False, args.threads)
+        blo_si, blo_ss, blo_qi, blo_qs = run_align_topk(q_seqs, t_seqs, BLOSUM62, 11, 1, args.top_k, False, args.threads)
         np.savez_compressed(
             cache_path, rid_va=rid_va, rid_tr=rid_tr,
             pam_sym_idx=pam_si, pam_sym_sc=pam_ss, pam_qn_idx=pam_qi, pam_qn_sc=pam_qs,
             blo_sym_idx=blo_si, blo_sym_sc=blo_ss, blo_qn_idx=blo_qi, blo_qn_sc=blo_qs,
         )
-        print(f"[Saved] {cache_path} ({cache_path.stat().st_size / 1e6:.2f} MB)", flush=True)
+
+    # Load or compute extra alignment views (BLOSUM62 Global NW + BioPhys Amphipathic SW)
+    extra_path = Path(args.extra_cache)
+    if extra_path.exists():
+        print(f"[Cache 2/2] Loading {extra_path}", flush=True)
+        ze = np.load(extra_path, allow_pickle=False)
+        if not np.array_equal(ze["rid_va"], rid_va) or not np.array_equal(ze["rid_tr"], rid_tr):
+            raise ValueError("Extra alignment cache row_id mismatch")
+        nw_si, nw_ss = ze["nw_sym_idx"], ze["nw_sym_sc"]
+        bio_si, bio_ss = ze["bio_sym_idx"], ze["bio_sym_sc"]
+    else:
+        extra_path.parent.mkdir(parents=True, exist_ok=True)
+        q_seqs, t_seqs = f39.sequences[va39], f39.sequences[tr39]
+        print("[Extra 1/2] Exact Global Needleman-Wunsch BLOSUM62 (go=11, ge=1)...", flush=True)
+        nw_si, nw_ss, nw_qi, nw_qs = run_align_topk(q_seqs, t_seqs, BLOSUM62, 11, 1, args.top_k, True, args.threads)
+        print("[Extra 2/2] Exact Biophysical Amphipathic SW (go=8, ge=1)...", flush=True)
+        bio_si, bio_ss, bio_qi, bio_qs = run_align_topk(q_seqs, t_seqs, BIOPHYS, 8, 1, args.top_k, False, args.threads)
+        np.savez_compressed(
+            extra_path, rid_va=rid_va, rid_tr=rid_tr,
+            nw_sym_idx=nw_si, nw_sym_sc=nw_ss, nw_qn_idx=nw_qi, nw_qn_sc=nw_qs,
+            bio_sym_idx=bio_si, bio_sym_sc=bio_ss, bio_qn_idx=bio_qi, bio_qn_sc=bio_qs,
+        )
+        print(f"[Saved] {extra_path} ({extra_path.stat().st_size / 1e6:.2f} MB)", flush=True)
 
     s_max_pam = pam_ss[:, 0]
     s_max_blo = blo_ss[:, 0]
-    print("\n=== [Part A] Standalone Pure-Alignment kNN on fine39 (v2 Val, 0 PLM, 0 GPU) ===", flush=True)
-    print(f"  PAM30_sym top1 coverage: >=0.70: {(s_max_pam>=0.70).mean()*100:.1f}% | 0.50-0.70: {((s_max_pam>=0.50)&(s_max_pam<0.70)).mean()*100:.1f}% | <0.50: {(s_max_pam<0.50).mean()*100:.1f}%")
-    print(f"  BLOS62_sym top1 coverage: >=0.70: {(s_max_blo>=0.70).mean()*100:.1f}% | 0.50-0.70: {((s_max_blo>=0.50)&(s_max_blo<0.70)).mean()*100:.1f}% | <0.50: {(s_max_blo<0.50).mean()*100:.1f}%")
+    s_max_nw = nw_ss[:, 0]
+    s_max_bio = bio_ss[:, 0]
 
-    channels = {
-        "PAM30_sym": (pam_si, pam_ss),
-        "PAM30_qnorm": (pam_qi, pam_qs),
-        "BLOSUM62_sym": (blo_si, blo_ss),
-        "BLOSUM62_qnorm": (blo_qi, blo_qs),
+    print("\n=== [Part A] Multi-View Standalone Alignment kNN Diagnostics (0 PLM, 0 GPU) ===", flush=True)
+    # Fixed clean baseline (K=16, tau=12.0, a0=0.05) across all 4 alignment views & cluster/chem variants
+    views = {
+        "BLOSUM62_sw": (blo_si, blo_ss),
+        "PAM30_sw": (pam_si, pam_ss),
+        "BLOSUM62_nw": (nw_si, nw_ss),
+        "BioPhys_sw": (bio_si, bio_ss),
     }
-    best_probs = {}
-    for cname, (ni, ns) in channels.items():
-        best_score, best_cfg, best_p = -1.0, None, None
-        for k_use in (16, 32, 64):
-            for tau in (6.0, 10.0, 16.0):
-                for a0 in (0.1, 0.3, 0.5, 1.0):
-                    p = knn_probabilities(ni, ns, y_tr, prior, top_k=k_use, tau=tau, alpha0=a0)
-                    mac, tail, mic, t1 = eval_ranking(y_va, p, tail_mask)
-                    if mac + mic > best_score:
-                        best_score = mac + mic
-                        best_cfg = (k_use, tau, a0, mac, tail, mic, t1)
-                        best_p = p
-        k_use, tau, a0, mac, tail, mic, t1 = best_cfg
-        best_probs[cname] = best_p
-        print(f"  {cname:16s} (K={k_use:2d}, tau={tau:4.1f}, a0={a0:3.1f}) | MacroAP={mac:6.2f}% | Tail18AP={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
+    p_views = {}
+    for vname, (ni, ns) in views.items():
+        p = knn_probabilities(ni, ns, y_tr, prior, top_k=16, tau=12.0, alpha0=0.05)
+        p_views[vname] = p
+        mac, tail, mic, t1 = eval_ranking(y_va, p, tail_mask)
+        print(f"  {vname:22s} (K=16,tau=12,a0=0.05) | MacroAP={mac:6.2f}% | Tail18={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
 
-    # Fixed, non-Val-tuned blend for strict leak-free 5-fold OOF evaluation
-    p_knn_fixed = (
-        knn_probabilities(blo_si, blo_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
-        + knn_probabilities(pam_si, pam_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
-        + 0.5 * knn_probabilities(pam_qi, pam_qs, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
-    ) / 2.5
-    mac, tail, mic, t1 = eval_ranking(y_va, p_knn_fixed, tail_mask)
-    print(f"  {'AlignBlend(fixed)':16s} (K=32, tau=10.0, a0=0.3) | MacroAP={mac:6.2f}% | Tail18AP={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
+    # Test Cluster dedup / inv_count & Chemistry match on BLOSUM62_sw
+    for label, kw in [
+        ("BLOS62_sw + dedup", dict(cluster_mode="dedup", cl_tr=cl_tr)),
+        ("BLOS62_sw + inv_cnt", dict(cluster_mode="inv_count", cl_tr=cl_tr)),
+        ("BLOS62_sw + chem(0.8)", dict(mod_q=mod_va, mod_t=mod_tr, beta_mod=0.8, d_q=d_va, d_t=d_tr, beta_d=1.0)),
+        ("BLOS62_sw + dedup+chem", dict(cluster_mode="dedup", cl_tr=cl_tr, mod_q=mod_va, mod_t=mod_tr, beta_mod=0.8, d_q=d_va, d_t=d_tr, beta_d=1.0)),
+    ]:
+        p = knn_probabilities(blo_si, blo_ss, y_tr, prior, top_k=16, tau=12.0, alpha0=0.05, **kw)
+        mac, tail, mic, t1 = eval_ranking(y_va, p, tail_mask)
+        print(f"  {label:22s}                      | MacroAP={mac:6.2f}% | Tail18={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
 
-    # Standalone 5-fold OOF StructEJ for AlignBlend
-    folds = cluster_folds(cl_va, k=5, seed=42)
-    lg_knn_all = logit(p_knn_fixed)
-    oof_knn_pred = np.zeros_like(y_va, dtype=bool)
-    for f in range(5):
-        tr, va = folds != f, folds == f
-        a, b0, b1 = fit_prior_aware_bce(lg_knn_all[tr], y_va[tr].astype(np.float32), logw39)
-        cal_tr = a * lg_knn_all[tr] + b0 - b1 * logw39[None, :]
-        cal_va = a * lg_knn_all[va] + b0 - b1 * logw39[None, :]
-        pw, cb = fit_pair_and_card_grid(sigmoid(cal_tr), y_va[tr], mutex39, pair39, top_m=8)
-        oof_knn_pred[va] = expected_jaccard_decode(sigmoid(cal_va), top_m=8, mutex_matrix=mutex39,
-                                                   pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-    print_row("Standalone AlignBlend StructEJ", y_va, oof_knn_pred, cl_va, labels39, s_max=s_max_pam)
+    # Check 4-view equal probability blend (with dedup+chem vs raw)
+    p_4v_raw = 0.25 * (p_views["BLOSUM62_sw"] + p_views["PAM30_sw"] + p_views["BLOSUM62_nw"] + p_views["BioPhys_sw"])
+    mac, tail, mic, t1 = eval_ranking(y_va, p_4v_raw, tail_mask)
+    print(f"  {'4-View Raw Blend':22s}                      | MacroAP={mac:6.2f}% | Tail18={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
 
-    # Part B: Gated Residual Fusion onto PLM run-dir if available
+    p_4v_dc = 0.25 * sum(
+        knn_probabilities(ni, ns, y_tr, prior, top_k=16, tau=12.0, alpha0=0.05,
+                          cluster_mode="dedup", cl_tr=cl_tr, mod_q=mod_va, mod_t=mod_tr, beta_mod=0.8,
+                          d_q=d_va, d_t=d_tr, beta_d=1.0)
+        for ni, ns in views.values()
+    )
+    mac, tail, mic, t1 = eval_ranking(y_va, p_4v_dc, tail_mask)
+    print(f"  {'4-View Dedup+Chem':22s}                      | MacroAP={mac:6.2f}% | Tail18={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
+
+    # Also test sharper kernel (K=16, tau=16, a0=0.02)
+    p_4v_sharp = 0.25 * sum(
+        knn_probabilities(ni, ns, y_tr, prior, top_k=16, tau=16.0, alpha0=0.02,
+                          cluster_mode="inv_count", cl_tr=cl_tr, mod_q=mod_va, mod_t=mod_tr, beta_mod=0.8,
+                          d_q=d_va, d_t=d_tr, beta_d=1.0)
+        for ni, ns in views.values()
+    )
+    mac, tail, mic, t1 = eval_ranking(y_va, p_4v_sharp, tail_mask)
+    print(f"  {'4-View InvCnt+Chem t16':22s}                      | MacroAP={mac:6.2f}% | Tail18={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
+
     run_dir = Path(args.run_dir)
     if not run_dir.exists():
-        print(f"\n[Info] --run-dir {run_dir} not found locally; run on V100 with --run-dir to execute Part B (PLM+kNN OOF fusion).", flush=True)
+        print(f"\n[Info] --run-dir {run_dir} not found locally; run on V100 for Part B.", flush=True)
         return
 
-    print(f"\n=== [Part B] Strict 5-Fold OOF Gated Residual Fusion on {run_dir.name} ===", flush=True)
+    print(f"\n=== [Part B] Strict 5-Fold OOF Ablation Suite on {run_dir.name} ===", flush=True)
     probs39, rid39 = load_seed_probs(run_dir, "fine39")
     if not np.array_equal(rid39, rid_va):
         raise ValueError("fine39 Val row_id mismatch")
@@ -605,82 +748,75 @@ def main():
             if not np.array_equal(z["row_id"], rid_va):
                 raise ValueError(f"row_id mismatch in {xp}")
             probs39.append(np.asarray(z["probabilities"], dtype=np.float64))
-    print(f"  Loaded {len(probs39)} fine39 Val probability arrays.", flush=True)
 
-    # Optional major15 S1 Exact Mutex
     has_m15 = (run_dir / "major15_s42").exists()
-    lg15_list = None
+    lg15_list, y15_tr_for39, prior15, y15_va, logw15 = None, None, None, None, None
     if has_m15:
         m15 = PeptideData(args.data_root, "major15")
         tr15, va15 = m15.indices("train"), m15.indices("val")
         st15 = label_statistics(m15.y[tr15], m15.clusters[tr15], list(m15.labels))
         logw15 = np.log(np.maximum(np.asarray(st15["positive_weights"], dtype=np.float64), 1e-6))
         probs15, rid15 = load_seed_probs(run_dir, "major15")
-        m15_pos = {int(r): i for i, r in enumerate(rid15)}
-        align15 = np.array([m15_pos[int(r)] for r in rid39], dtype=np.int64)
+        for xp in args.extra_m15_npz:
+            with np.load(xp, allow_pickle=False) as z:
+                if not np.array_equal(z["row_id"], rid15):
+                    raise ValueError(f"m15 row_id mismatch in {xp}")
+                probs15.append(np.asarray(z["probabilities"], dtype=np.float64))
+        m15_va_pos = {int(r): i for i, r in enumerate(rid15)}
+        align15 = np.array([m15_va_pos[int(r)] for r in rid39], dtype=np.int64)
         y15_va = m15.y[va15][align15].astype(np.float32)
         lg15_list = [logit(p[align15]) for p in probs15]
+        # Exact alignment of m15.y onto f39 Train indices (rid_tr) for dual-task major15 kNN!
+        m15_all_pos = {int(r): i for i, r in enumerate(m15.rows)}
+        tr39_in_m15 = np.array([m15_all_pos[int(r)] for r in rid_tr], dtype=np.int64)
+        y15_tr_for39 = m15.y[tr39_in_m15].astype(bool)
+        prior15 = (y15_tr_for39.sum(axis=0).astype(np.float64) + 0.5) / (len(y15_tr_for39) + 1.0)
 
+    print(f"  Loaded {len(probs39)} fine39 + {len(lg15_list) if lg15_list else 0} major15 Val models.", flush=True)
+
+    # Pre-build clean candidate kNN probability sets (zero Val peeking — fixed biophysical presets!)
+    knn_variants = {
+        "V0_old_blend": (
+            knn_probabilities(blo_si, blo_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
+            + knn_probabilities(pam_si, pam_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
+        ) / 2.0,
+        "V1_blo_sharp": knn_probabilities(blo_si, blo_ss, y_tr, prior, top_k=16, tau=12.0, alpha0=0.05),
+        "V2_4view_raw": p_4v_raw,
+        "V3_4view_dedup_chem": p_4v_dc,
+        "V4_4view_invcnt_chem_t16": p_4v_sharp,
+    }
+    # Corresponding major15 kNN for dual-task S1
+    p15_knn_4v = None
+    if has_m15:
+        p15_knn_4v = 0.25 * sum(
+            knn_probabilities(ni, ns, y15_tr_for39, prior15, top_k=16, tau=12.0, alpha0=0.05,
+                              cluster_mode="dedup", cl_tr=cl_tr, mod_q=mod_va, mod_t=mod_tr, beta_mod=0.8,
+                              d_q=d_va, d_t=d_tr, beta_d=1.0)
+            for ni, ns in views.values()
+        )
+        m15_ap = float(average_precision_score(y15_va.astype(bool).ravel(), p15_knn_4v.ravel())) * 100.0
+        print(f"  Standalone major15 4-View Dedup+Chem kNN MicroAP = {m15_ap:.2f}%", flush=True)
+
+    folds = cluster_folds(cl_va, k=5, seed=42)
     lg39_list = [logit(p) for p in probs39]
-    llr_knn = logit(p_knn_fixed) - logit(prior)[None, :]  # (N, 39) Log-Likelihood Ratio evidence
-    s_gate_feat = 0.5 * (s_max_pam + s_max_blo)
+    s_gate = 0.25 * (s_max_pam + s_max_blo + np.clip(s_max_nw, 0.0, 1.0) + s_max_bio)
 
-    oof_plm_cal = np.zeros_like(probs39[0], dtype=np.float64)
-    oof_fused_cal = np.zeros_like(probs39[0], dtype=np.float64)
-    oof_pred_base = np.zeros_like(y_va, dtype=bool)
-    oof_pred_lin = np.zeros_like(y_va, dtype=bool)
-    oof_pred_gate = np.zeros_like(y_va, dtype=bool)
-    oof_pred_s1_base = np.zeros_like(y_va, dtype=bool)
-    oof_pred_s1_gate = np.zeros_like(y_va, dtype=bool)
-    fold_best_gate = []
-
+    # Precompute fold-calibrated PLM logits once (exact same across all ablations)
+    fold_plm = []
+    oof_plm_base = np.zeros_like(y_va, dtype=bool)
+    oof_s1_base = np.zeros_like(y_va, dtype=bool)
     for f in range(5):
         tr, va = folds != f, folds == f
-        c39_tr = np.zeros((tr.sum(), len(labels39)), dtype=np.float64)
-        c39_va = np.zeros((va.sum(), len(labels39)), dtype=np.float64)
+        c39_tr = np.zeros((tr.sum(), 39), dtype=np.float64)
+        c39_va = np.zeros((va.sum(), 39), dtype=np.float64)
         for lg in lg39_list:
             a, b0, b1 = fit_prior_aware_bce(lg[tr], y_va[tr].astype(np.float32), logw39)
             c39_tr += (a * lg[tr] + b0 - b1 * logw39[None, :]) / len(lg39_list)
             c39_va += (a * lg[va] + b0 - b1 * logw39[None, :]) / len(lg39_list)
-        oof_plm_cal[va] = c39_va
+        pw0, cb0 = fit_pair_and_card_grid(sigmoid(c39_tr), y_va[tr], mutex39, pair39, top_m=8)
+        oof_plm_base[va] = expected_jaccard_decode(sigmoid(c39_va), 8, mutex39, pair39, pw0, cb0)
 
-        pw, cb = fit_pair_and_card_grid(sigmoid(c39_tr), y_va[tr], mutex39, pair39, top_m=8)
-        oof_pred_base[va] = expected_jaccard_decode(sigmoid(c39_va), top_m=8, mutex_matrix=mutex39,
-                                                    pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-
-        # 1) Linear LLR residual (1 scalar gamma, fitted strictly on tr)
-        best_g, best_j = 0.0, -1.0
-        for g in (0.0, 0.03, 0.06, 0.10, 0.15, 0.22, 0.30):
-            pred_tr = expected_jaccard_decode(sigmoid(c39_tr + g * llr_knn[tr]), top_m=8,
-                                              mutex_matrix=mutex39, pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-            j = sample_jaccard(y_va[tr], pred_tr)
-            if j > best_j:
-                best_j, best_g = j, g
-        oof_pred_lin[va] = expected_jaccard_decode(sigmoid(c39_va + best_g * llr_knn[va]), top_m=8,
-                                                   mutex_matrix=mutex39, pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-
-        # 2) Similarity-gated LLR residual (2 scalars: gamma, s0 with fixed kappa=12.0, fitted strictly on tr)
-        best_cfg, best_j = (0.0, 0.55), -1.0
-        for s0 in (0.45, 0.55, 0.65, 0.72):
-            gate_tr = sigmoid(12.0 * (s_gate_feat[tr] - s0))[:, None]
-            for g in (0.0, 0.05, 0.10, 0.18, 0.28, 0.40):
-                z_tr = c39_tr + g * gate_tr * llr_knn[tr]
-                pred_tr = expected_jaccard_decode(sigmoid(z_tr), top_m=8, mutex_matrix=mutex39,
-                                                  pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-                j = sample_jaccard(y_va[tr], pred_tr)
-                if j > best_j:
-                    best_j, best_cfg = j, (g, s0)
-        g_opt, s0_opt = best_cfg
-        fold_best_gate.append((g_opt, s0_opt))
-        gate_tr = sigmoid(12.0 * (s_gate_feat[tr] - s0_opt))[:, None]
-        gate_va = sigmoid(12.0 * (s_gate_feat[va] - s0_opt))[:, None]
-        z_fused_tr = c39_tr + g_opt * gate_tr * llr_knn[tr]
-        z_fused_va = c39_va + g_opt * gate_va * llr_knn[va]
-        oof_fused_cal[va] = z_fused_va
-        oof_pred_gate[va] = expected_jaccard_decode(sigmoid(z_fused_va), top_m=8, mutex_matrix=mutex39,
-                                                    pair_matrix=pair39, pair_weight=pw, card_bias=cb)
-
-        # 3) S1 Exact Mutex (major15 + fine39) without vs with gated kNN
+        c15_tr = c15_va = None
         if has_m15:
             c15_tr = np.zeros((tr.sum(), 15), dtype=np.float64)
             c15_va = np.zeros((va.sum(), 15), dtype=np.float64)
@@ -688,37 +824,124 @@ def main():
                 a, b0, b1 = fit_prior_aware_bce(lg[tr], y15_va[tr], logw15)
                 c15_tr += (a * lg[tr] + b0 - b1 * logw15[None, :]) / len(lg15_list)
                 c15_va += (a * lg[va] + b0 - b1 * logw15[None, :]) / len(lg15_list)
-            d15_base_tr = c15_tr - mutex_implied_axis_logits(c39_tr, proj39, labels39)
-            d15_base_va = c15_va - mutex_implied_axis_logits(c39_va, proj39, labels39)
-            best_gs1, best_js1 = 0.0, -1.0
+            d15_tr = c15_tr - mutex_implied_axis_logits(c39_tr, proj39, labels39)
+            d15_va = c15_va - mutex_implied_axis_logits(c39_va, proj39, labels39)
+            best_g1, best_j1 = 0.0, -1.0
             for gs1 in (0.0, 0.5, 0.75, 1.0, 1.25):
-                p_tr = s1_axis_pot_decode(c39_tr, d15_base_tr, proj39, 8, mutex39, pair39, pw, cb, gs1)
-                j = sample_jaccard(y_va[tr], p_tr)
-                if j > best_js1:
-                    best_js1, best_gs1 = j, gs1
-            oof_pred_s1_base[va] = s1_axis_pot_decode(c39_va, d15_base_va, proj39, 8, mutex39, pair39, pw, cb, best_gs1)
+                j = sample_jaccard(y_va[tr], s1_axis_pot_decode(c39_tr, d15_tr, proj39, 8, mutex39, pair39, pw0, cb0, gs1))
+                if j > best_j1:
+                    best_j1, best_g1 = j, gs1
+            oof_s1_base[va] = s1_axis_pot_decode(c39_va, d15_va, proj39, 8, mutex39, pair39, pw0, cb0, best_g1)
+        fold_plm.append((tr, va, c39_tr, c39_va, pw0, cb0, c15_tr, c15_va))
 
-            d15_f_tr = c15_tr - mutex_implied_axis_logits(z_fused_tr, proj39, labels39)
-            d15_f_va = c15_va - mutex_implied_axis_logits(z_fused_va, proj39, labels39)
-            best_gs1f, best_js1f = 0.0, -1.0
-            for gs1 in (0.0, 0.5, 0.75, 1.0, 1.25):
-                p_tr = s1_axis_pot_decode(z_fused_tr, d15_f_tr, proj39, 8, mutex39, pair39, pw, cb, gs1)
-                j = sample_jaccard(y_va[tr], p_tr)
-                if j > best_js1f:
-                    best_js1f, best_gs1f = j, gs1
-            oof_pred_s1_gate[va] = s1_axis_pot_decode(z_fused_va, d15_f_va, proj39, 8, mutex39, pair39, pw, cb, best_gs1f)
-
-    m0, t0, mi0, top0 = eval_ranking(y_va, sigmoid(oof_plm_cal), tail_mask)
-    m1, t1, mi1, top1 = eval_ranking(y_va, sigmoid(oof_fused_cal), tail_mask)
-    print(f"  Ranking PLM Base  : MacroAP={m0:6.2f}% | Tail18AP={t0:6.2f}% | MicroAP={mi0:6.2f}% | Top1={top0:6.2f}%")
-    print(f"  Ranking PLM + kNN : MacroAP={m1:6.2f}% ({m1-m0:+.2f}) | Tail18AP={t1:6.2f}% ({t1-t0:+.2f}) | MicroAP={mi1:6.2f}% ({mi1-mi0:+.2f}) | Top1={top1:6.2f}% ({top1-top0:+.2f})")
-    print(f"  Selected fold (gamma, s0): {fold_best_gate}\n")
-    print_row("0. PLM Base StructEJ", y_va, oof_pred_base, cl_va, labels39, s_max=s_max_pam)
-    print_row("1. PLM + Linear Align-kNN", y_va, oof_pred_lin, cl_va, labels39, s_max=s_max_pam)
-    print_row("2. PLM + Gated Align-kNN", y_va, oof_pred_gate, cl_va, labels39, s_max=s_max_pam)
+    print("\n--- Baselines (Strict 5-Fold OOF) ---", flush=True)
+    print_row("0. PLM Base StructEJ", y_va, oof_plm_base, cl_va, labels39, s_max_pam, d_va)
     if has_m15:
-        print_row("3. S1 ExactMutex Base", y_va, oof_pred_s1_base, cl_va, labels39, s_max=s_max_pam)
-        print_row("4. S1 ExactMutex + Gated kNN", y_va, oof_pred_s1_gate, cl_va, labels39, s_max=s_max_pam)
+        print_row("0b. S1 ExactMutex Base", y_va, oof_s1_base, cl_va, labels39, s_max_pam, d_va)
+
+    def eval_fusion(name, p_knn_39, fusion_mode="cal_interp", use_m15_knn=False, refit_pw_cb=False):
+        oof_pred = np.zeros_like(y_va, dtype=bool)
+        oof_s1 = np.zeros_like(y_va, dtype=bool)
+        oof_z = np.zeros((len(y_va), 39), dtype=np.float64)
+        lg_k = logit(p_knn_39)
+        llr_k = lg_k - logit(prior)[None, :]
+        lg_k15 = logit(p15_knn_4v) if (use_m15_knn and p15_knn_4v is not None) else None
+
+        for tr, va, c39_tr, c39_va, pw0, cb0, c15_tr, c15_va in fold_plm:
+            # Fold-internal 3-param calibration of kNN logits
+            ak, b0k, b1k = fit_prior_aware_bce(lg_k[tr], y_va[tr].astype(np.float32), logw39)
+            zk_tr = ak * lg_k[tr] + b0k - b1k * logw39[None, :]
+            zk_va = ak * lg_k[va] + b0k - b1k * logw39[None, :]
+
+            if fusion_mode == "gated_llr":
+                best_cfg, best_j = (0.0, 0.50), -1.0
+                for s0 in (0.40, 0.50, 0.60):
+                    gt = sigmoid(12.0 * (s_gate[tr] - s0))[:, None]
+                    for g in (0.0, 0.08, 0.14, 0.20, 0.28):
+                        j = sample_jaccard(y_va[tr], expected_jaccard_decode(sigmoid(c39_tr + g * gt * llr_k[tr]), 8, mutex39, pair39, pw0, cb0))
+                        if j > best_j:
+                            best_j, best_cfg = j, (g, s0)
+                g, s0 = best_cfg
+                z_tr = c39_tr + g * sigmoid(12.0 * (s_gate[tr] - s0))[:, None] * llr_k[tr]
+                z_va = c39_va + g * sigmoid(12.0 * (s_gate[va] - s0))[:, None] * llr_k[va]
+
+            elif fusion_mode == "cal_interp":
+                # Similarity-gated convex interpolation in identical calibrated log-odds units
+                best_cfg, best_j = (0.0, 0.50), -1.0
+                for s0 in (0.35, 0.48, 0.60):
+                    gt = sigmoid(10.0 * (s_gate[tr] - s0))[:, None]
+                    for lam in (0.0, 0.12, 0.20, 0.28, 0.36):
+                        w_tr = lam * gt
+                        z_try = (1.0 - w_tr) * c39_tr + w_tr * zk_tr
+                        j = sample_jaccard(y_va[tr], expected_jaccard_decode(sigmoid(z_try), 8, mutex39, pair39, pw0, cb0))
+                        if j > best_j:
+                            best_j, best_cfg = j, (lam, s0)
+                lam, s0 = best_cfg
+                w_tr = lam * sigmoid(10.0 * (s_gate[tr] - s0))[:, None]
+                w_va = lam * sigmoid(10.0 * (s_gate[va] - s0))[:, None]
+                z_tr = (1.0 - w_tr) * c39_tr + w_tr * zk_tr
+                z_va = (1.0 - w_va) * c39_va + w_va * zk_va
+
+            elif fusion_mode == "conf_2d":
+                # 2D gate: high alignment similarity AND/OR uncertain PLM (1 - max_p_plm)
+                unc_tr = (1.0 - sigmoid(c39_tr).max(axis=1))[:, None]
+                unc_va = (1.0 - sigmoid(c39_va).max(axis=1))[:, None]
+                best_cfg, best_j = (0.20, 0.0, 0.45), -1.0
+                for s0 in (0.38, 0.50):
+                    gt = sigmoid(10.0 * (s_gate[tr] - s0))[:, None]
+                    for lam in (0.14, 0.22, 0.30):
+                        for u_w in (0.0, 0.35, 0.70):
+                            w_tr = np.clip(lam * gt * (1.0 + u_w * unc_tr), 0.0, 0.65)
+                            z_try = (1.0 - w_tr) * c39_tr + w_tr * zk_tr
+                            j = sample_jaccard(y_va[tr], expected_jaccard_decode(sigmoid(z_try), 8, mutex39, pair39, pw0, cb0))
+                            if j > best_j:
+                                best_j, best_cfg = j, (lam, u_w, s0)
+                lam, u_w, s0 = best_cfg
+                w_tr = np.clip(lam * sigmoid(10.0 * (s_gate[tr] - s0))[:, None] * (1.0 + u_w * unc_tr), 0.0, 0.65)
+                w_va = np.clip(lam * sigmoid(10.0 * (s_gate[va] - s0))[:, None] * (1.0 + u_w * unc_va), 0.0, 0.65)
+                z_tr = (1.0 - w_tr) * c39_tr + w_tr * zk_tr
+                z_va = (1.0 - w_va) * c39_va + w_va * zk_va
+            else:
+                raise ValueError(fusion_mode)
+
+            pw, cb = fit_pair_and_card_grid(sigmoid(z_tr), y_va[tr], mutex39, pair39, top_m=8) if refit_pw_cb else (pw0, cb0)
+            oof_z[va] = z_va
+            oof_pred[va] = expected_jaccard_decode(sigmoid(z_va), 8, mutex39, pair39, pw, cb)
+
+            if has_m15:
+                m15_tr, m15_va = c15_tr, c15_va
+                if lg_k15 is not None:
+                    a15, b015, b115 = fit_prior_aware_bce(lg_k15[tr], y15_va[tr], logw15)
+                    zk15_tr = a15 * lg_k15[tr] + b015 - b115 * logw15[None, :]
+                    zk15_va = a15 * lg_k15[va] + b015 - b115 * logw15[None, :]
+                    gt15_tr = 0.22 * sigmoid(10.0 * (s_gate[tr] - 0.45))[:, None]
+                    gt15_va = 0.22 * sigmoid(10.0 * (s_gate[va] - 0.45))[:, None]
+                    m15_tr = (1.0 - gt15_tr) * c15_tr + gt15_tr * zk15_tr
+                    m15_va = (1.0 - gt15_va) * c15_va + gt15_va * zk15_va
+                d15_tr = m15_tr - mutex_implied_axis_logits(z_tr, proj39, labels39)
+                d15_va = m15_va - mutex_implied_axis_logits(z_va, proj39, labels39)
+                best_gs1, best_js1 = 0.0, -1.0
+                for gs1 in (0.0, 0.5, 0.75, 1.0, 1.25):
+                    j = sample_jaccard(y_va[tr], s1_axis_pot_decode(z_tr, d15_tr, proj39, 8, mutex39, pair39, pw, cb, gs1))
+                    if j > best_js1:
+                        best_js1, best_gs1 = j, gs1
+                oof_s1[va] = s1_axis_pot_decode(z_va, d15_va, proj39, 8, mutex39, pair39, pw, cb, best_gs1)
+
+        mac, tail, mic, t1 = eval_ranking(y_va, sigmoid(oof_z), tail_mask)
+        print_row(f"{name} [fine39]", y_va, oof_pred, cl_va, labels39, s_max_pam, d_va)
+        if has_m15:
+            print_row(f"{name} [+S1]", y_va, oof_s1, cl_va, labels39, s_max_pam, d_va)
+        print(f"    -> OOF Ranking: MacroAP={mac:.2f}% | Tail18={tail:.2f}% | MicroAP={mic:.2f}% | Top1={t1:.2f}%", flush=True)
+
+    print("\n--- Ablation 1: Alignment Variant Comparison (Calibrated Log-Odds Interp) ---", flush=True)
+    for vname, pk in knn_variants.items():
+        eval_fusion(vname, pk, fusion_mode="cal_interp", use_m15_knn=False, refit_pw_cb=False)
+
+    print("\n--- Ablation 2: Fusion Mode + Dual-Task major15 kNN + Refit(pw,cb) on V3_4view_dedup_chem ---", flush=True)
+    eval_fusion("V3 + gated_llr", knn_variants["V3_4view_dedup_chem"], fusion_mode="gated_llr", use_m15_knn=False, refit_pw_cb=False)
+    eval_fusion("V3 + cal_interp + m15kNN", knn_variants["V3_4view_dedup_chem"], fusion_mode="cal_interp", use_m15_knn=True, refit_pw_cb=False)
+    eval_fusion("V3 + conf_2d + m15kNN", knn_variants["V3_4view_dedup_chem"], fusion_mode="conf_2d", use_m15_knn=True, refit_pw_cb=False)
+    eval_fusion("V3 + cal_interp + m15kNN + refit", knn_variants["V3_4view_dedup_chem"], fusion_mode="cal_interp", use_m15_knn=True, refit_pw_cb=True)
 
 
 if __name__ == "__main__":
