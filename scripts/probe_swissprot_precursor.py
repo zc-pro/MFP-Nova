@@ -21,10 +21,47 @@ import numpy as np
 
 from mfp_nova.data import PeptideData
 
-SWISSPROT_URL = (
+SWISSPROT_URLS = (
     "https://ftp.uniprot.org/pub/databases/uniprot/current_release/"
-    "knowledgebase/complete/uniprot_sprot.fasta.gz"
+    "knowledgebase/complete/uniprot_sprot.fasta.gz",
+    "https://ftp.ebi.ac.uk/pub/databases/uniprot/current_release/"
+    "knowledgebase/complete/uniprot_sprot.fasta.gz",
 )
+
+
+def download_with_progress(urls, dst_path, timeout=30):
+    tmp = dst_path.with_suffix(".part")
+    last_err = None
+    for url in urls:
+        print(f"[Download] Trying {url} ...", flush=True)
+        try:
+            t0 = time.time()
+            req = urllib.request.Request(url, headers={"User-Agent": "MFP-Nova/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                last_log = t0
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    now = time.time()
+                    if now - last_log >= 2.0:
+                        rate = done / 1e6 / max(now - t0, 1e-3)
+                        pct = f"{done * 100.0 / total:.1f}%" if total else f"{done / 1e6:.1f}MB"
+                        print(f"  [Progress] {done / 1e6:.1f} MB ({pct}) | {rate:.2f} MB/s", flush=True)
+                        last_log = now
+            tmp.replace(dst_path)
+            print(f"[Done] Downloaded {dst_path.stat().st_size / 1e6:.1f} MB in {time.time() - t0:.1f}s", flush=True)
+            return
+        except Exception as exc:
+            last_err = exc
+            print(f"  [Warn] Failed from {url}: {exc}", flush=True)
+            if tmp.exists():
+                tmp.unlink()
+    raise RuntimeError(f"All Swiss-Prot mirrors failed: {last_err}")
 
 _G_PREFIX_MAP = None
 _G_FLANK = 64
@@ -100,10 +137,7 @@ def main():
     fasta_path = Path(args.fasta_gz)
     fasta_path.parent.mkdir(parents=True, exist_ok=True)
     if not fasta_path.exists():
-        print(f"[Download] Fetching Swiss-Prot pure FASTA (~90 MB) -> {fasta_path}", flush=True)
-        t0 = time.time()
-        urllib.request.urlretrieve(SWISSPROT_URL, fasta_path)
-        print(f"[Done] Downloaded {fasta_path.stat().st_size / 1e6:.1f} MB in {time.time() - t0:.1f}s", flush=True)
+        download_with_progress(SWISSPROT_URLS, fasta_path, timeout=30)
     else:
         print(f"[Cache] Using existing {fasta_path} ({fasta_path.stat().st_size / 1e6:.1f} MB)", flush=True)
 
@@ -130,14 +164,16 @@ def main():
 
     t0 = time.time()
     workers = max(1, min(args.workers, os.cpu_count() or 1))
-    chunks = [proteins[i::workers] for i in range(workers)]
+    n_chunks = workers * 4
+    chunks = [proteins[i::n_chunks] for i in range(n_chunks)]
     merged = {}
     with Pool(processes=workers, initializer=_init_worker, initargs=(prefix_map, args.flank)) as pool:
-        for part in pool.map(_scan_chunk, chunks):
+        for done_c, part in enumerate(pool.imap_unordered(_scan_chunk, chunks), 1):
             for k, v in part.items():
                 if k not in merged or v[4] > merged[k][4]:
                     merged[k] = v
-    print(f"[Scan] Exact precursor search finished in {time.time() - t0:.1f}s -> {len(merged):,} hits", flush=True)
+            if done_c % workers == 0 or done_c == n_chunks:
+                print(f"  [Scan] {done_c}/{n_chunks} chunks ({time.time() - t0:.1f}s) | hits={len(merged):,}", flush=True)
 
     hit_mask = np.zeros(len(all_seqs), dtype=bool)
     for k in merged:

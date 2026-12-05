@@ -6,10 +6,17 @@ directly on top of our 65.78% champion (3-Seed ESM2 + W4View Align-kNN + S1 Exac
 """
 
 import argparse
+import os
 import time
 from pathlib import Path
 
+for _env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[_env] = "1"
+
 import numpy as np
+import torch
+
+torch.set_num_threads(2)
 
 from mfp_nova.bio_taxonomy import granularity_mutex_matrix
 from mfp_nova.data import PeptideData
@@ -191,6 +198,7 @@ def main():
 
     print("\n=== [Part B] Strict 5-Fold OOF Incremental Test: +Tabular-540 kNN on Top of 65.78% Champion ===", flush=True)
     for f in range(5):
+        tf = time.time()
         tr, va = folds != f, folds == f
         c39_tr = np.zeros((tr.sum(), 39), dtype=np.float64)
         c39_va = np.zeros((va.sum(), 39), dtype=np.float64)
@@ -206,14 +214,14 @@ def main():
         at, b0t, b1t = fit_prior_aware_bce(lg_tb[tr], y_va[tr].astype(np.float32), logw39)
         ztb_tr, ztb_va = at * lg_tb[tr] + b0t - b1t * logw39[None, :], at * lg_tb[va] + b0t - b1t * logw39[None, :]
 
-        # Champion conf_2d Align-kNN
+        # Champion conf_2d Align-kNN (focused grid)
         unc_tr = (1.0 - sigmoid(c39_tr).max(axis=1))[:, None]
         unc_va = (1.0 - sigmoid(c39_va).max(axis=1))[:, None]
         best_cfg, best_j = (0.22, 0.35, 0.45), -1.0
         for s0 in (0.35, 0.45, 0.55):
             gt = sigmoid(10.0 * (s_gate[tr] - s0))[:, None]
-            for lam in (0.15, 0.22, 0.30, 0.38):
-                for u_w in (0.0, 0.35, 0.70):
+            for lam in (0.22, 0.30, 0.38):
+                for u_w in (0.35, 0.70):
                     w_tr = np.clip(lam * gt * (1.0 + u_w * unc_tr), 0.0, 0.65)
                     z_try = (1.0 - w_tr) * c39_tr + w_tr * zal_tr
                     j = sample_jaccard(y_va[tr], expected_jaccard_decode(sigmoid(z_try), 8, mutex39, pair39, pw0, cb0))
@@ -229,10 +237,10 @@ def main():
         oof_champ[va] = expected_jaccard_decode(sigmoid(zc_va), 8, mutex39, pair39, pw_c, cb_c)
 
         # Add Tabular-540 kNN gated by tabular cosine similarity s_tab (2 scalars: lt, st0 fitted on tr)
-        best_tcfg, best_tj = (0.0, 0.50), -1.0
-        for st0 in (0.40, 0.55, 0.70):
+        best_tcfg, best_tj = (0.0, 0.55), -1.0
+        for st0 in (0.45, 0.60, 0.72):
             gtb = sigmoid(10.0 * (s_tab[tr] - st0))[:, None]
-            for lt in (0.0, 0.06, 0.12, 0.20, 0.28):
+            for lt in (0.0, 0.08, 0.16, 0.25):
                 wt = lt * gtb
                 z_try = (1.0 - wt) * zc_tr + wt * ztb_tr
                 j = sample_jaccard(y_va[tr], expected_jaccard_decode(sigmoid(z_try), 8, mutex39, pair39, pw_c, cb_c))
@@ -271,6 +279,7 @@ def main():
                 if j > best_j1:
                     best_j1, best_g1 = j, gs1
             out_arr[va] = s1_axis_pot_decode(z_a_va, d15_va, proj39, 8, mutex39, pair39, pw_c, cb_c, best_g1)
+        print(f"  [Fold {f + 1}/5] tab=(lt={lt}, st0={st0}) done in {time.time() - tf:.1f}s", flush=True)
 
     m0, t0, mi0, top0 = eval_ranking(y_va, sigmoid(oof_z_c), tail_mask)
     m1, t1, mi1, top1 = eval_ranking(y_va, sigmoid(oof_z_t), tail_mask)
