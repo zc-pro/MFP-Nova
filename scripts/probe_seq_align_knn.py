@@ -554,9 +554,9 @@ def main():
     best_probs = {}
     for cname, (ni, ns) in channels.items():
         best_score, best_cfg, best_p = -1.0, None, None
-        for k_use in (16, 32):
-            for tau in (10.0, 16.0, 24.0):
-                for a0 in (0.5, 2.0):
+        for k_use in (16, 32, 64):
+            for tau in (6.0, 10.0, 16.0):
+                for a0 in (0.1, 0.3, 0.5, 1.0):
                     p = knn_probabilities(ni, ns, y_tr, prior, top_k=k_use, tau=tau, alpha0=a0)
                     mac, tail, mic, t1 = eval_ranking(y_va, p, tail_mask)
                     if mac + mic > best_score:
@@ -567,21 +567,25 @@ def main():
         best_probs[cname] = best_p
         print(f"  {cname:16s} (K={k_use:2d}, tau={tau:4.1f}, a0={a0:3.1f}) | MacroAP={mac:6.2f}% | Tail18AP={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
 
-    # Combined pure-alignment blend (equal average of PAM30_sym + BLOSUM62_sym + PAM30_qnorm)
-    p_knn_blend = (best_probs["PAM30_sym"] + best_probs["BLOSUM62_sym"] + 0.5 * best_probs["PAM30_qnorm"]) / 2.5
-    mac, tail, mic, t1 = eval_ranking(y_va, p_knn_blend, tail_mask)
-    print(f"  {'AlignBlend(3ch)':16s}                     | MacroAP={mac:6.2f}% | Tail18AP={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
+    # Fixed, non-Val-tuned blend for strict leak-free 5-fold OOF evaluation
+    p_knn_fixed = (
+        knn_probabilities(blo_si, blo_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
+        + knn_probabilities(pam_si, pam_ss, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
+        + 0.5 * knn_probabilities(pam_qi, pam_qs, y_tr, prior, top_k=32, tau=10.0, alpha0=0.3)
+    ) / 2.5
+    mac, tail, mic, t1 = eval_ranking(y_va, p_knn_fixed, tail_mask)
+    print(f"  {'AlignBlend(fixed)':16s} (K=32, tau=10.0, a0=0.3) | MacroAP={mac:6.2f}% | Tail18AP={tail:6.2f}% | MicroAP={mic:6.2f}% | Top1={t1:6.2f}%", flush=True)
 
     # Standalone 5-fold OOF StructEJ for AlignBlend
     folds = cluster_folds(cl_va, k=5, seed=42)
-    lg_knn_all = logit(p_knn_blend)
+    lg_knn_all = logit(p_knn_fixed)
     oof_knn_pred = np.zeros_like(y_va, dtype=bool)
     for f in range(5):
         tr, va = folds != f, folds == f
         a, b0, b1 = fit_prior_aware_bce(lg_knn_all[tr], y_va[tr].astype(np.float32), logw39)
         cal_tr = a * lg_knn_all[tr] + b0 - b1 * logw39[None, :]
         cal_va = a * lg_knn_all[va] + b0 - b1 * logw39[None, :]
-        pw, cb, _ = fit_pair_and_card_grid(sigmoid(cal_tr), y_va[tr], mutex39, pair39, top_m=8)
+        pw, cb = fit_pair_and_card_grid(sigmoid(cal_tr), y_va[tr], mutex39, pair39, top_m=8)
         oof_knn_pred[va] = expected_jaccard_decode(sigmoid(cal_va), top_m=8, mutex_matrix=mutex39,
                                                    pair_matrix=pair39, pair_weight=pw, card_bias=cb)
     print_row("Standalone AlignBlend StructEJ", y_va, oof_knn_pred, cl_va, labels39, s_max=s_max_pam)
@@ -618,7 +622,7 @@ def main():
         lg15_list = [logit(p[align15]) for p in probs15]
 
     lg39_list = [logit(p) for p in probs39]
-    llr_knn = logit(p_knn_blend) - logit(prior)[None, :]  # (N, 39) Log-Likelihood Ratio evidence
+    llr_knn = logit(p_knn_fixed) - logit(prior)[None, :]  # (N, 39) Log-Likelihood Ratio evidence
     s_gate_feat = 0.5 * (s_max_pam + s_max_blo)
 
     oof_plm_cal = np.zeros_like(probs39[0], dtype=np.float64)
@@ -640,7 +644,7 @@ def main():
             c39_va += (a * lg[va] + b0 - b1 * logw39[None, :]) / len(lg39_list)
         oof_plm_cal[va] = c39_va
 
-        pw, cb, _ = fit_pair_and_card_grid(sigmoid(c39_tr), y_va[tr], mutex39, pair39, top_m=8)
+        pw, cb = fit_pair_and_card_grid(sigmoid(c39_tr), y_va[tr], mutex39, pair39, top_m=8)
         oof_pred_base[va] = expected_jaccard_decode(sigmoid(c39_va), top_m=8, mutex_matrix=mutex39,
                                                     pair_matrix=pair39, pair_weight=pw, card_bias=cb)
 
