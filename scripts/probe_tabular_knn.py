@@ -6,6 +6,7 @@ directly on top of our 65.78% champion (3-Seed ESM2 + W4View Align-kNN + S1 Exac
 """
 
 import argparse
+import faulthandler
 import os
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ for _env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUME
 import numpy as np
 import torch
 
-torch.set_num_threads(2)
+torch.set_num_threads(1)
 
 from mfp_nova.bio_taxonomy import granularity_mutex_matrix
 from mfp_nova.data import PeptideData
@@ -80,6 +81,7 @@ def cosine_topk(q_norm, t_norm, top_k=32, batch=1024):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", default="data/therapeutic_2025_v2")
+    parser.add_argument("--tab-cache", default="runs/_cache/v2_val_train_tab_top32.npz")
     parser.add_argument("--sw-cache", default="runs/_cache/v2_val_train_sw_top64.npz")
     parser.add_argument("--extra-cache", default="runs/_cache/v2_val_train_align_extra_top64.npz")
     parser.add_argument("--run-dir", default="runs/v2_final_3seed_cos65_20261204_110739")
@@ -107,20 +109,33 @@ def main():
     pair39 = compute_train_pair_coupling(f39.y[tr39], mutex_matrix=mutex39, smoothing=25.0, clip=4.0)
     proj39 = np.asarray(function_projection(labels39, "fine39"), dtype=bool)
 
-    tab = np.load(Path(args.data_root) / "arrays/tabular_raw.npz", allow_pickle=False)
-    if not np.array_equal(tab["row_id"], f39.rows):
-        raise ValueError("tabular_raw row_id mismatch")
-    x_all, av_all = tab["X"], tab["value_available"]
-    n_phys = int(tab["physchem_columns_count"])
+    tab_cache = Path(args.tab_cache)
+    if tab_cache.exists():
+        print(f"[Cache] Loading {tab_cache}", flush=True)
+        zt = np.load(tab_cache, allow_pickle=False)
+        if not np.array_equal(zt["rid_va"], rid_va) or not np.array_equal(zt["rid_tr"], rid_tr):
+            raise ValueError("Tabular cache row_id mismatch")
+        idx_p, sc_p = zt["idx_p"], zt["sc_p"]
+        idx_s, sc_s = zt["idx_s"], zt["sc_s"]
+        idx_b, sc_b = zt["idx_b"], zt["sc_b"]
+    else:
+        tab = np.load(Path(args.data_root) / "arrays/tabular_raw.npz", allow_pickle=False)
+        if not np.array_equal(tab["row_id"], f39.rows):
+            raise ValueError("tabular_raw row_id mismatch")
+        x_all, av_all = tab["X"], tab["value_available"]
+        n_phys = int(tab["physchem_columns_count"])
 
-    phys_tr, phys_va, _, _ = zscore_and_l2(x_all[tr39, :n_phys], av_all[tr39, :n_phys], x_all[va39, :n_phys], av_all[va39, :n_phys])
-    str_tr, str_va, _, str_va_ok = zscore_and_l2(x_all[tr39, n_phys:], av_all[tr39, n_phys:], x_all[va39, n_phys:], av_all[va39, n_phys:])
-    both_tr, both_va, _, _ = zscore_and_l2(x_all[tr39], av_all[tr39], x_all[va39], av_all[va39])
+        phys_tr, phys_va, _, _ = zscore_and_l2(x_all[tr39, :n_phys], av_all[tr39, :n_phys], x_all[va39, :n_phys], av_all[va39, :n_phys])
+        str_tr, str_va, _, _ = zscore_and_l2(x_all[tr39, n_phys:], av_all[tr39, n_phys:], x_all[va39, n_phys:], av_all[va39, n_phys:])
+        both_tr, both_va, _, _ = zscore_and_l2(x_all[tr39], av_all[tr39], x_all[va39], av_all[va39])
 
-    idx_p, sc_p = cosine_topk(phys_va, phys_tr, top_k=32)
-    idx_s, sc_s = cosine_topk(str_va, str_tr, top_k=32)
-    idx_b, sc_b = cosine_topk(both_va, both_tr, top_k=32)
-    print(f"[Compute] Exact 3-view Tabular Cosine-kNN finished in {time.time() - t0:.1f}s", flush=True)
+        idx_p, sc_p = cosine_topk(phys_va, phys_tr, top_k=32)
+        idx_s, sc_s = cosine_topk(str_va, str_tr, top_k=32)
+        idx_b, sc_b = cosine_topk(both_va, both_tr, top_k=32)
+        tab_cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(tab_cache, rid_va=rid_va, rid_tr=rid_tr,
+                            idx_p=idx_p, sc_p=sc_p, idx_s=idx_s, sc_s=sc_s, idx_b=idx_b, sc_b=sc_b)
+        print(f"[Compute] Exact 3-view Tabular Cosine-kNN finished & cached in {time.time() - t0:.1f}s", flush=True)
 
     print("\n=== [Part A] Standalone Raw Physchem-515 / 3D-Struct-25 Cosine-kNN (0 PLM, 0 Align) ===", flush=True)
     p_phys = knn_probabilities(idx_p, sc_p, y_tr, prior, top_k=16, tau=14.0, alpha0=0.05, chem_q=chem5_va, chem_t=chem5_tr, beta_chem=1.5)
@@ -156,6 +171,8 @@ def main():
     print(f"  {'0.75 Align + 0.25 Tab540':24s} | MacroAP={mac1:6.2f}% ({mac1-mac0:+.2f}) | Tail18={tail1:6.2f}% ({tail1-tail0:+.2f}) | MicroAP={mic1:6.2f}% ({mic1-mic0:+.2f}) | Top1={t11:6.2f}% ({t11-t10:+.2f})", flush=True)
 
     # Part B: Strict 5-Fold OOF incremental test ON TOP OF our 65.78% champion!
+    faulthandler.dump_traceback_later(30, repeat=True)
+    print("[Step B1] Loading fine39 & major15 Val probabilities...", flush=True)
     run_dir = Path(args.run_dir)
     probs39, rid39 = load_seed_probs(run_dir, "fine39")
     m15 = PeptideData(args.data_root, "major15")
@@ -170,6 +187,7 @@ def main():
     y15_tr = m15.y[tr39_in_m15].astype(bool)
     prior15 = (y15_tr.sum(axis=0).astype(np.float64) + 0.5) / (len(y15_tr) + 1.0)
 
+    print("[Step B2] Computing major15 Align/Tabular kNN...", flush=True)
     p15_align = sum(
         w_4v[k] * knn_probabilities(ni, ns, y15_tr, prior15, top_k=16, tau=12.0, alpha0=0.05,
                                     chem_q=chem5_va, chem_t=chem5_tr, beta_chem=1.5)
